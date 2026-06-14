@@ -80,21 +80,20 @@ class WikiLinter:
             print(f"    [INFO] {len(low_conf)} low-confidence edges (< {threshold})")
 
     def _check_contradictory_relations(self):
-        edge_map = {}
-        for u, v, attrs in self.graph.edges(data=True):
-            key = (u, v)
-            if key not in edge_map:
-                edge_map[key] = []
-            edge_map[key].append(attrs.get("relation", ""))
-
         contradictions = []
-        for (u, v), relations in edge_map.items():
-            unique_relations = set(relations)
-            if len(unique_relations) > 1:
+        for u, v, attrs in self.graph.edges(data=True):
+            relations_list = attrs.get("relations", [])
+            if relations_list:
+                unique = {r.get("relation", "") for r in relations_list if r.get("relation")}
+            else:
+                rel = attrs.get("relation", "")
+                unique = {rel} if rel else set()
+
+            if len(unique) > 1:
                 contradictions.append({
                     "subject": u,
                     "object": v,
-                    "conflicting_relations": list(unique_relations),
+                    "conflicting_relations": sorted(unique),
                 })
 
         if contradictions and self.llm_config:

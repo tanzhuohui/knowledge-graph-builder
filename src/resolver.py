@@ -36,6 +36,7 @@ class EntityResolver:
         self.threshold = threshold
         self.llm_config = self._load_llm_config(llm_config_path)
         self.entity_map = {}
+        self._merged_aliases = []
 
     def _load_llm_config(self, path):
         if path is None:
@@ -55,6 +56,7 @@ class EntityResolver:
 
     def resolve(self, triples):
         name_to_canonical = {}
+        merged = []
 
         for triple in triples:
             for key in ["subject", "object"]:
@@ -64,8 +66,12 @@ class EntityResolver:
                 if name not in name_to_canonical:
                     canonical = self._find_or_register(name, name_to_canonical)
                     name_to_canonical[name] = canonical
+                    if canonical != name:
+                        merged.append((name, canonical))
                 triple[key] = name_to_canonical[name]
 
+        self.entity_map = name_to_canonical
+        self._merged_aliases = merged
         return triples
 
     def _find_or_register(self, name, mapping):
@@ -99,14 +105,19 @@ class EntityResolver:
 如果新实体与列表中某个实体指向同一事物，直接返回该实体名称。否则返回 "NEW"。
 只返回名称或 NEW，不要其他内容。
 """
-        try:
-            provider = self.llm_config["llm"].get("provider", "ollama")
-            if provider == "lmstudio":
-                return self._ask_lmstudio(prompt, existing_names)
-            return self._ask_ollama(prompt, existing_names)
-        except Exception:
-            pass
+        provider = self.llm_config["llm"].get("provider", "ollama")
+        last_err = None
+        for attempt in range(3):
+            try:
+                if provider == "lmstudio":
+                    return self._ask_lmstudio(prompt, existing_names)
+                return self._ask_ollama(prompt, existing_names)
+            except Exception as e:
+                last_err = e
+                import time
+                time.sleep(1.5 ** attempt)
 
+        print(f"  Resolver LLM failed after 3 attempts ({provider}): {last_err}")
         return None
 
     def _ask_lmstudio(self, prompt, existing_names):
@@ -142,7 +153,13 @@ class EntityResolver:
         return None
 
     def get_stats(self):
+        if not self.entity_map:
+            return {"unique_entities": 0, "merged_aliases": 0}
+        unique = set(self.entity_map.values())
+        merged_count = len(self.entity_map) - len(unique)
+        if hasattr(self, "_merged_aliases"):
+            merged_count = max(merged_count, len(self._merged_aliases))
         return {
-            "unique_entities": len(set(self.entity_map.values())),
-            "merged_aliases": len(self.entity_map) - len(set(self.entity_map.values())),
+            "unique_entities": len(unique),
+            "merged_aliases": merged_count,
         }

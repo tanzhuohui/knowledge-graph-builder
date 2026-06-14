@@ -1,6 +1,6 @@
 # LLM Knowledge Graph Builder
 
-> 项目版本: v1.5.0 | 最后更新: 2026-06-06
+> 项目版本: v1.9.3 | 最后更新: 2026-06-13
 
 基于大语言模型的知识图谱构建工具。从文档中自动抽取实体和关系，构建结构化知识图谱，并自动编译为可读的 Markdown Wiki。支持**增量更新**和**双向同步**（Obsidian ↔ Graph）。
 
@@ -71,7 +71,7 @@ knowledge-graph-builder/
 │   ├── wiki_sync.py             # [NEW] 双向同步 (Wiki → Graph)
 │   └── incremental_tracker.py   # [NEW] 增量更新追踪器
 ├── data/
-│   ├── raw/                     # 放入原始文档 (.md / .txt / .csv / .docx / .xlsx / .pptx)
+│   ├── raw/                     # 放入原始文档 (.md / .txt / .csv / .docx / .xlsx / .pptx / .pdf)
 │   ├── chunks/                  # 分块输出
 │   ├── triples/                 # 抽取的三元组
 │   │   └── incremental_state.json  # 增量状态快照
@@ -250,6 +250,7 @@ python scripts/run_extraction.py
 - **Word (.docx)**: 按段落提取文本，自动分块
 - **Excel (.xlsx)**: 每行转为一个文本块，格式为 `Sheet=名称, 行 N: 列名=值, ...`
 - **PowerPoint (.pptx)**: 每张幻灯片为一个 chunk
+- **PDF (.pdf)**: 按页提取文本，每页为一个 chunk
 
 ### 使用方法
 
@@ -280,6 +281,16 @@ cp screenshot.jpg data/raw/
 
 python scripts/run_extraction.py
 ```
+
+## Schema 自动优化
+
+本项目支持根据文档内容利用 LLM 自动分析和优化实体/关系类型定义：
+
+- **全量采样**：读取 `data/raw/` 中所有文档（含 Office、图片），按 `batch_max_chars` 自动分批
+- **跨批次去重**：多批次 LLM 调用结果自动去重合并
+- **交互式流程**：检测到新增文件或 `--full` 全量重建时询问是否运行
+- **手动触发**：`python scripts/run_extraction.py --schema-update`
+- **非交互模式**：`python scripts/run_extraction.py --schema-update --yes`
 
 ## 飞书知识库同步
 

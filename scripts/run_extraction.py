@@ -25,12 +25,13 @@ from src.wiki_linter import WikiLinter
 from src.wiki_sync import WikiSync
 from src.incremental_tracker import IncrementalTracker
 from src.vector_store import VectorStore
+from src.schema_analyzer import SchemaAnalyzer
 
 
 def _chunk_suffix(filepath):
     """返回 chunk 文件后缀"""
     base = os.path.basename(filepath)
-    for ext in (".md", ".txt", ".csv", ".docx", ".xlsx", ".pptx",
+    for ext in (".md", ".txt", ".csv", ".docx", ".xlsx", ".pptx", ".pdf",
                 ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
         if base.endswith(ext):
             return base[: -len(ext)] + "_chunks.json"
@@ -103,6 +104,8 @@ def main():
     parser.add_argument("--sync-wiki", action="store_true", help="同步 Wiki 页面的修改到图谱（双向同步）")
     parser.add_argument("--wiki-only", action="store_true", help="仅同步 Wiki，跳过文档抽取管线")
     parser.add_argument("--rag", action="store_true", help="启用向量检索增强抽取（RAG上下文补充）")
+    parser.add_argument("--schema-update", action="store_true", help="根据文档内容分析并更新 schema.json")
+    parser.add_argument("--yes", action="store_true", help="自动确认所有交互提示（非交互模式）")
     args = parser.parse_args()
 
     print("=" * 60)
@@ -119,24 +122,27 @@ def main():
         os.makedirs(d, exist_ok=True)
 
     # ---- 双向同步（Wiki → Graph）----
+    wiki_changes_pending = False
     if args.sync_wiki or args.wiki_only:
         print("\n[Sync] Checking wiki modifications → graph...")
         entities_dir = os.path.join(wiki_dir, "entities")
-        if os.path.exists(entities_dir):
+        if not os.path.exists(entities_dir):
+            print("  No wiki found. Skipping wiki sync.")
+        elif args.wiki_only:
             existing_graph = load_existing_graph()
-            if existing_graph is not None:
+            if existing_graph is None:
+                print("  No existing graph to sync into.")
+            else:
                 syncer = WikiSync(existing_graph, wiki_dir)
                 sync_results = syncer.sync_all(dry_run=False)
                 if sync_results:
                     print(f"  Applied {len(sync_results)} wiki change(s)")
                     save_graph(existing_graph, graphs_dir)
-                    if args.wiki_only:
-                        print("  Wiki sync complete. Exiting (--wiki-only).")
-                        return
-            else:
-                print("  No existing graph to sync into. Skipping wiki sync.")
+                else:
+                    print("  No wiki changes to apply")
         else:
-            print("  No wiki found. Skipping wiki sync.")
+            print("  Deferring wiki sync — will apply after graph rebuild")
+            wiki_changes_pending = True
 
     if args.wiki_only:
         return
@@ -151,17 +157,18 @@ def main():
     docx_files = glob.glob(os.path.join(raw_dir, "**/*.docx"), recursive=True)
     xlsx_files = glob.glob(os.path.join(raw_dir, "**/*.xlsx"), recursive=True)
     pptx_files = glob.glob(os.path.join(raw_dir, "**/*.pptx"), recursive=True)
+    pdf_files = glob.glob(os.path.join(raw_dir, "**/*.pdf"), recursive=True)
     image_files = glob.glob(os.path.join(raw_dir, "**/*.png"), recursive=True) \
                 + glob.glob(os.path.join(raw_dir, "**/*.jpg"), recursive=True) \
                 + glob.glob(os.path.join(raw_dir, "**/*.jpeg"), recursive=True) \
                 + glob.glob(os.path.join(raw_dir, "**/*.webp"), recursive=True) \
                 + glob.glob(os.path.join(raw_dir, "**/*.bmp"), recursive=True) \
                 + glob.glob(os.path.join(raw_dir, "**/*.gif"), recursive=True)
-    all_files = md_files + txt_files + csv_files + docx_files + xlsx_files + pptx_files + image_files
+    all_files = md_files + txt_files + csv_files + docx_files + xlsx_files + pptx_files + pdf_files + image_files
 
     if not all_files:
         print("  No documents found in data/raw/")
-        print("  Place .md, .txt, .csv, .docx, .xlsx, .pptx or image files there and run again.")
+        print("  Place .md, .txt, .csv, .docx, .xlsx, .pptx, .pdf or image files there and run again.")
         return
 
     # ---- 增量判断 ----
@@ -188,8 +195,26 @@ def main():
         if not files_to_process and not deleted_files:
             print("  无文档变更")
 
+    # ---- Schema 分析（可选）----
+    should_analyze = args.schema_update or (not incremental_mode and not args.wiki_only) or (incremental_mode and files_to_process)
+    if should_analyze and not args.wiki_only:
+        if args.yes or input("\n? 是否根据文档内容分析并优化 schema.json? [Y/n] ").strip().lower() in ("", "y", "yes"):
+            print("\n[Schema Analysis] Analyzing documents for schema optimization...")
+            analyzer = SchemaAnalyzer()
+            suggestions = analyzer.analyze(files_to_process if files_to_process else all_files)
+            new_schema, changes = analyzer.merge_suggestions(suggestions)
+            has_changes = analyzer.show_diff(changes)
+            if has_changes:
+                if args.yes or input("  是否应用以上更改到 schema.json? [Y/n] ").strip().lower() in ("", "y", "yes"):
+                    analyzer.update_schema(new_schema)
+                    print("  Schema 已更新，将使用新 schema 进行后续抽取")
+                else:
+                    print("  Schema 未更改")
+            else:
+                print("  当前 schema 已足够覆盖文档内容")
+
     # ---- Step 1: Chunking ----
-    print("\n[1/8] Chunking documents...")
+    print("\n[1/9] Chunking documents...")
     chunker = DocumentChunker()
     new_chunks = []
 
@@ -231,7 +256,7 @@ def main():
         print("\n[RAG] No chunks to index, skipping vector store")
 
     # ---- Step 2: Extract triples ----
-    print("\n[2/8] Extracting entity-relation triples...")
+    print("\n[2/9] Extracting entity-relation triples...")
 
     all_triples = []
 
@@ -280,6 +305,7 @@ def main():
                 try:
                     triples = extractor.extract(chunk["text"], chunk["id"], related_contexts,
                                                image_path=chunk.get("image_path"))
+                    new_triples.extend(triples)
                 except Exception as e:
                     print(f"  ERROR on chunk {chunk['id']}: {e}")
 
@@ -320,7 +346,7 @@ def main():
         return
 
     # ---- Step 3: Entity resolution ----
-    print("\n[3/8] Resolving entities...")
+    print("\n[3/9] Resolving entities...")
     resolver = EntityResolver()
     resolved_triples = resolver.resolve(all_triples)
 
@@ -330,7 +356,7 @@ def main():
     print(f"  Resolved triples saved")
 
     # ---- Step 4: Build graph ----
-    print("\n[4/8] Building knowledge graph...")
+    print("\n[4/9] Building knowledge graph...")
     builder = GraphBuilder()
     builder.build_from_triples(resolved_triples)
     stats = builder.get_stats()
@@ -339,7 +365,7 @@ def main():
     graphml_path, gexf_path, json_path = save_graph(builder.graph, graphs_dir)
 
     # ---- Step 5: Inference ----
-    print("\n[5/8] Running graph inference...")
+    print("\n[5/9] Running graph inference...")
     inferencer = GraphInferencer(builder.graph)
     insights = inferencer.get_key_insights()
 
@@ -359,7 +385,7 @@ def main():
         json.dump(insights, f, indent=2, ensure_ascii=False, default=str)
 
     # ---- Step 6: Visualization ----
-    print("\n[6/8] Exporting visualization files...")
+    print("\n[6/9] Exporting visualization files...")
     visualizer = GraphVisualizer(builder.graph)
     visualizer.export_graphml(graphml_path)
     visualizer.export_gexf(gexf_path)
@@ -373,15 +399,26 @@ def main():
     print(f"    Connected: {summary['is_connected']}")
 
     # ---- Step 7: Wiki ----
-    print("\n[7/8] Compiling Markdown Knowledge Base...")
+    print("\n[7/9] Compiling Markdown Knowledge Base...")
     wiki_builder = WikiBuilder(builder.graph, wiki_dir)
     wiki_builder.compile()
 
     # ---- Step 8: Wiki Lint ----
-    print("\n[8/8] Running wiki lint checks...")
+    print("\n[8/9] Running wiki lint checks...")
     linter = WikiLinter(builder.graph, wiki_dir)
     lint_report = linter.lint()
     linter.save_report()
+
+    # ---- Step 9: Apply deferred wiki sync ----
+    if wiki_changes_pending:
+        print("\n[9/9] Applying deferred wiki changes to new graph...")
+        syncer = WikiSync(builder.graph, wiki_dir)
+        sync_results = syncer.sync_all(dry_run=False)
+        if sync_results:
+            print(f"  Applied {len(sync_results)} wiki change(s)")
+            save_graph(builder.graph, graphs_dir)
+        else:
+            print("  No wiki changes to apply")
 
     # ---- 更新增量状态 ----
     chunk_to_file = {}

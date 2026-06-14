@@ -20,7 +20,7 @@ class DocumentChunker:
             return yaml.safe_load(f)["chunking"]
 
     def chunk_file(self, filepath):
-        """根据文件类型分块，支持 md/txt/csv/docx/xlsx/pptx/图片"""
+        """根据文件类型分块，支持 md/txt/csv/docx/xlsx/pptx/pdf/图片"""
         ext = os.path.splitext(filepath)[1].lower()
         if ext == '.csv':
             return self.chunk_csv(filepath)
@@ -30,6 +30,8 @@ class DocumentChunker:
             return self.chunk_xlsx(filepath)
         elif ext == '.pptx':
             return self.chunk_pptx(filepath)
+        elif ext == '.pdf':
+            return self.chunk_pdf(filepath)
         elif ext in self.IMAGE_EXTENSIONS:
             return self.chunk_image(filepath)
         else:
@@ -61,7 +63,7 @@ class DocumentChunker:
                         "source": source,
                         "index": i,
                         "text": text,
-                        "word_count": len(text.split()),
+                        "word_count": self._measure(text),
                     })
         except Exception as e:
             print(f"  CSV 解析错误 {filepath}: {e}")
@@ -100,7 +102,7 @@ class DocumentChunker:
                         "source": source,
                         "index": len(chunks),
                         "text": text,
-                        "word_count": len(text.split()),
+                        "word_count": self._measure(text),
                     })
         return chunks
 
@@ -125,7 +127,33 @@ class DocumentChunker:
                     "source": source,
                     "index": i - 1,
                     "text": text,
-                    "word_count": len(text.split()),
+                    "word_count": self._measure(text),
+                })
+        if not chunks:
+            chunks.append({
+                "id": f"{source}_empty",
+                "source": source,
+                "index": 0,
+                "text": "",
+                "word_count": 0,
+            })
+        return chunks
+
+    def chunk_pdf(self, filepath):
+        """将 PDF 文件按页分块"""
+        from pypdf import PdfReader
+        source = os.path.basename(filepath)
+        reader = PdfReader(filepath)
+        chunks = []
+        for i, page in enumerate(reader.pages):
+            text = page.extract_text()
+            if text and text.strip():
+                chunks.append({
+                    "id": f"{source}_page_{i}",
+                    "source": source,
+                    "index": i,
+                    "text": text.strip(),
+                    "word_count": self._measure(text),
                 })
         if not chunks:
             chunks.append({
@@ -158,9 +186,13 @@ class DocumentChunker:
         else:
             return self._fixed_chunk(text, source)
 
+    def _measure(self, text):
+        """字符长度：中文和英文均按字符计数，避免中文全归为一个词的问题"""
+        return len(text.strip())
+
     def _fixed_chunk(self, text, source):
-        chunk_size = self.config.get("chunk_size", 1500)
-        overlap = self.config.get("overlap", 250)
+        chunk_size = self.config.get("chunk_size", 3000)
+        overlap = self.config.get("overlap", 500)
         separator = self.config.get("separator", "\n\n")
 
         paragraphs = text.split(separator)
@@ -169,18 +201,18 @@ class DocumentChunker:
         current_len = 0
 
         for para in paragraphs:
-            para_len = len(para.split())
+            para_len = self._measure(para)
             if current_len + para_len > chunk_size and current:
-                chunks.append(" ".join(current))
+                chunks.append("\n\n".join(current))
                 tail = current[-1] if len(current) > 1 else ""
                 current = [tail, para] if tail else [para]
-                current_len = len(tail.split()) + para_len
+                current_len = self._measure(tail) + para_len
             else:
                 current.append(para)
                 current_len += para_len
 
         if current:
-            chunks.append(" ".join(current))
+            chunks.append("\n\n".join(current))
 
         return [
             {
@@ -188,30 +220,28 @@ class DocumentChunker:
                 "source": source,
                 "index": i,
                 "text": chunk.strip(),
-                "word_count": len(chunk.split()),
+                "word_count": self._measure(chunk),
             }
             for i, chunk in enumerate(chunks)
             if chunk.strip()
         ]
 
     def _sliding_window(self, text, source):
-        chunk_size = self.config.get("chunk_size", 1500)
-        overlap = self.config.get("overlap", 250)
-        words = text.split()
+        chunk_size = self.config.get("chunk_size", 3000)
+        overlap = self.config.get("overlap", 500)
+        step = max(1, chunk_size - overlap)
         chunks = []
-        step = chunk_size - overlap
 
-        for i in range(0, len(words), step):
-            window = words[i:i + chunk_size]
-            if not window:
+        for start in range(0, len(text), step):
+            slice_text = text[start:start + chunk_size]
+            if not slice_text:
                 break
-            chunk_text = " ".join(window)
             chunks.append({
                 "id": f"{source}_chunk_{len(chunks)}",
                 "source": source,
                 "index": len(chunks),
-                "text": chunk_text.strip(),
-                "word_count": len(window),
+                "text": slice_text.strip(),
+                "word_count": self._measure(slice_text),
             })
 
         return chunks

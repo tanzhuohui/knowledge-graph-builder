@@ -27,22 +27,32 @@ class GraphInferencer:
             return []
 
     def find_transitive_relations(self):
+        """Find transitive (2-hop) relations: A --R1--> B --R2--> C  implies  A --R1_VIA_R2--> C."""
         inferred = []
-        for node in self.graph.nodes():
-            successors = list(nx.descendants(self.graph, node))
-            for successor in successors:
-                if not self.graph.has_edge(node, successor):
-                    paths = list(
-                        nx.all_simple_paths(self.graph, node, successor, cutoff=2)
-                    )
-                    if paths:
-                        inferred.append({
-                            "subject": node,
-                            "relation": "INFLUENCES",
-                            "object": successor,
-                            "confidence": 0.5,
-                            "source": "transitive_inference",
-                        })
+        seen = set()
+        for u, v in self.graph.edges():
+            edge_uv = self.graph.edges[u, v]
+            conf_uv = edge_uv.get("confidence", 0.5)
+            rel_uv = edge_uv.get("relation", "RELATED_TO")
+            for w in self.graph.successors(v):
+                if w == u or self.graph.has_edge(u, w):
+                    continue
+                key = (u, w)
+                if key in seen:
+                    continue
+                seen.add(key)
+                edge_vw = self.graph.edges[v, w]
+                conf_vw = edge_vw.get("confidence", 0.5)
+                rel_vw = edge_vw.get("relation", "RELATED_TO")
+                relation = f"{rel_uv}_VIA_{rel_vw}"
+                confidence = round(min(conf_uv, conf_vw) * 0.8, 3)
+                inferred.append({
+                    "subject": u,
+                    "relation": relation,
+                    "object": w,
+                    "confidence": confidence,
+                    "source": "transitive_inference",
+                })
         return inferred
 
     def compute_centrality(self):

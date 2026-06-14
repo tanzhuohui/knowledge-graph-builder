@@ -4,16 +4,18 @@ import json
 import yaml
 import requests
 import time
+import concurrent.futures
 from collections import defaultdict
 
 
 class WikiBuilder:
-    def __init__(self, graph, output_dir, config_path=None, chunks_dir=None):
+    def __init__(self, graph, output_dir, config_path=None, chunks_dir=None, max_workers=5):
         self.graph = graph
         self.output_dir = output_dir
         self.entities_dir = os.path.join(output_dir, "entities")
         self.llm_config = self._load_llm_config(config_path)
         self.chunk_to_source = self._load_chunk_mapping(chunks_dir)
+        self.max_workers = max_workers
 
     def _load_llm_config(self, path):
         if path is None:
@@ -255,7 +257,7 @@ class WikiBuilder:
             f"",
         ])
 
-        return "\n".join(lines)
+        return "\n".join(lines), entity_type
 
     def _generate_index(self, entity_pages):
         """生成按来源分组的知识库索引"""
@@ -343,34 +345,34 @@ class WikiBuilder:
 
     def compile(self):
         os.makedirs(self.entities_dir, exist_ok=True)
-        entity_pages = []
         nodes = list(self.graph.nodes())
-
-        # Filter junk entities
         valid_nodes = [n for n in nodes if not self._is_junk_entity(n)]
         skipped = len(nodes) - len(valid_nodes)
         print(f"  Compiling {len(valid_nodes)} valid entities (skipped {skipped} junk)...")
+        print(f"  Using {self.max_workers} concurrent workers...")
 
-        for i, entity_name in enumerate(valid_nodes):
-            if i % 10 == 0:
-                print(f"    Processing entity {i+1}/{len(valid_nodes)}: {entity_name[:40]}")
+        entity_pages = []
 
-            page_content = self._generate_entity_page(entity_name)
-            filename = self._safe_filename(entity_name)
-            filepath = os.path.join(self.entities_dir, f"{filename}.md")
-
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(page_content)
-
-            entity_type = self._get_entity_type(entity_name)
-            entity_pages.append({
-                "name": entity_name,
-                "filename": filename,
-                "type": entity_type,
-                "filepath": filepath,
-            })
-
-            time.sleep(0.1)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
+            future_map = {executor.submit(self._generate_entity_page, name): name for name in valid_nodes}
+            for i, future in enumerate(concurrent.futures.as_completed(future_map), start=1):
+                entity_name = future_map[future]
+                try:
+                    page_content, entity_type = future.result()
+                    filename = self._safe_filename(entity_name)
+                    filepath = os.path.join(self.entities_dir, f"{filename}.md")
+                    with open(filepath, "w", encoding="utf-8") as f:
+                        f.write(page_content)
+                    entity_pages.append({
+                        "name": entity_name,
+                        "filename": filename,
+                        "type": entity_type,
+                        "filepath": filepath,
+                    })
+                    if i % 10 == 0 or i == len(valid_nodes):
+                        print(f"    Completed {i}/{len(valid_nodes)}")
+                except Exception as e:
+                    print(f"    ERROR on {entity_name}: {e}")
 
         print(f"  Generating index.md...")
         index_content = self._generate_index(entity_pages)

@@ -1,6 +1,23 @@
 import networkx as nx
 import os
 import json
+import copy
+
+
+def _scalarize(g):
+    """将图副本中的 set/list/dict 属性转为标量字符串，供 GraphML/GEXF 导出使用。"""
+    for _, attrs in g.nodes(data=True):
+        for k, v in list(attrs.items()):
+            if isinstance(v, set):
+                attrs[k] = ", ".join(sorted(v))
+            elif isinstance(v, (list, dict)):
+                attrs[k] = json.dumps(v, ensure_ascii=False)
+    for _, _, attrs in g.edges(data=True):
+        for k, v in list(attrs.items()):
+            if isinstance(v, set):
+                attrs[k] = ", ".join(sorted(v))
+            elif isinstance(v, (list, dict)):
+                attrs[k] = json.dumps(v, ensure_ascii=False)
 
 
 class GraphVisualizer:
@@ -9,19 +26,18 @@ class GraphVisualizer:
 
     def export_graphml(self, filepath):
         os.makedirs(os.path.dirname(filepath) if os.path.dirname(filepath) else ".", exist_ok=True)
-        
-        # Fix: GraphML only supports scalar values. Convert sets/lists to strings.
-        for _, attrs in self.graph.nodes(data=True):
-            if "types" in attrs and isinstance(attrs["types"], (set, list)):
-                attrs["types"] = ", ".join(sorted(list(attrs["types"])))
-                
-        nx.write_graphml(self.graph, filepath)
+        g = copy.deepcopy(self.graph)
+        _scalarize(g)
+        nx.write_graphml(g, filepath)
         print(f"  Exported GraphML: {filepath}")
         return filepath
 
     def export_gexf(self, filepath):
+        """Export graph to GEXF format; convert set/list attributes to strings."""
         os.makedirs(os.path.dirname(filepath) if os.path.dirname(filepath) else ".", exist_ok=True)
-        nx.write_gexf(self.graph, filepath)
+        g = copy.deepcopy(self.graph)
+        _scalarize(g)
+        nx.write_gexf(g, filepath)
         print(f"  Exported GEXF: {filepath}")
         return filepath
 
@@ -41,7 +57,7 @@ class GraphVisualizer:
             if "types" in node and isinstance(node["types"], set):
                 node["types"] = list(node["types"])
         with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+            json.dump(data, f, indent=2, ensure_ascii=False, default=str)
         print(f"  Exported JSON: {filepath}")
         return filepath
 

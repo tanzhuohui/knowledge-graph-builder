@@ -266,10 +266,32 @@ class EntityExtractor:
                     raise
 
     def _parse_json(self, raw_text):
-        json_match = re.search(r'\[.*\]', raw_text, re.DOTALL)
-        if json_match:
-            return json.loads(json_match.group())
-        raise ValueError(f"No JSON array found in response: {raw_text[:200]}")
+        start = raw_text.find('[')
+        if start == -1:
+            raise ValueError(f"No JSON array found in response: {raw_text[:200]}")
+        depth = 0
+        in_string = False
+        escape_next = False
+        for i in range(start, len(raw_text)):
+            ch = raw_text[i]
+            if escape_next:
+                escape_next = False
+                continue
+            if ch == '\\' and in_string:
+                escape_next = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+                if depth == 0:
+                    return json.loads(raw_text[start:i + 1])
+        raise ValueError(f"Unbalanced brackets in response: {raw_text[:200]}")
 
     def extract(self, text, chunk_id="unknown", related_contexts=None, image_path=None):
         if image_path:

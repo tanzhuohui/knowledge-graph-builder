@@ -45,7 +45,10 @@ class GraphQuerier:
             for node, dist in neighbors.items():
                 if node == entity_name:
                     continue
-                edges = self.graph.edges[node]
+                edges = [
+                    {"from": u, "to": v, **attrs}
+                    for u, v, attrs in self.graph.edges(node, data=True)
+                ]
                 results.append({
                     "entity": node,
                     "distance": dist,

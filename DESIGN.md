@@ -99,7 +99,7 @@ knowledge-graph-builder/
 │   └── incremental_tracker.py   # [NEW] 增量更新追踪器
 │
 ├── data/
-│   ├── raw/                     # 原始文档 (.md / .txt / .csv / .docx / .xlsx / .pptx / feishu_images)
+│   ├── raw/                     # 原始文档 (.md / .txt / .csv / .docx / .xlsx / .pptx / .pdf / feishu_images)
 │   ├── chunks/                  # 分块后的文本
 │   ├── triples/                 # 抽取的三元组 (JSON)
 │   │   └── incremental_state.json  # [NEW] 增量状态快照
@@ -129,10 +129,10 @@ knowledge-graph-builder/
 - **固定长度分块**：按段落聚合，控制 chunk_size (默认 1500 词)
 - **滑动窗口分块**：保留 overlap (默认 250 词)，避免切断语义
 - **CSV 分块**：按行分块，每行转为 `行 N: 列名=值, ...` 格式
-- **Office 分块**：`.docx` 按段落、`.xlsx` 按行（含 Sheet 名）、`.pptx` 按幻灯片
+- **Office 分块**：`.docx` 按段落、`.xlsx` 按行（含 Sheet 名）、`.pptx` 按幻灯片、`.pdf` 按页
 - **图片分块**：每张图片为一个 chunk，携带 `image_path` 字段供视觉模型处理
 - 输出格式：`{"id", "source", "index", "text", "word_count"}`
-- 支持文件类型：`.md`, `.txt`, `.csv`, `.docx`, `.xlsx`, `.pptx`, 图片 (.png/.jpg/.jpeg/.webp/.bmp/.gif)
+- 支持文件类型：`.md`, `.txt`, `.csv`, `.docx`, `.xlsx`, `.pptx`, `.pdf`, 图片 (.png/.jpg/.jpeg/.webp/.bmp/.gif)
 
 #### 2.2.2 实体关系抽取 (`extractor.py`)
 
@@ -158,9 +158,9 @@ knowledge-graph-builder/
 #### 2.2.5 推理分析 (`inferencer.py`)
 
 - **路径发现**：`find_paths(source, target, max_depth)`
-- **传递推理**：A→B→C ⇒ 推断 A→C (confidence=0.5)
+- **传递推理**：A→B→C ⇒ 推断 A `{R1}_VIA_{R2}` C（置信度 = min(conf₁, conf₂) × 0.8）
 - **中心性计算**：Degree, PageRank, Betweenness
-- **社区发现**：Girvan-Newman 模块度最大化
+- **社区发现**：Clauset-Newman-Moore 贪心模块度优化 (`greedy_modularity_communities`)
 
 #### 2.2.6 维基编译器 (`wiki_builder.py`)
 
@@ -298,7 +298,22 @@ python scripts/run_rag_search.py "NPU RK3588" -k 5 --graph
 python scripts/run_rag_search.py --rebuild
 ```
 
-### 2.11 技术栈更新
+### 2.11 Schema 自动优化 (`schema_analyzer.py`) — [NEW]
+
+根据文档内容利用 LLM 分析并自动优化 `config/schema.json`：
+
+**工作流程：**
+1. 读取 `data/raw/` 中**全部**文档，每种格式自动提取文本（`.md`/`.txt`/`.csv`/`.docx`/`.xlsx`/`.pptx`/`.pdf`/图片）
+2. 按 `batch_max_chars=20000` 自动分批，每批内的文档样本结合当前 schema 构建 prompt
+3. 逐批调用 LLM 分析是否需要新增/修改实体类型或关系类型，跨批次**去重合并**建议
+4. 展示汇总 diff 给用户确认后写回 `config/schema.json`
+
+**触发方式：**
+- **自动提示**：检测到新增文件或 `--full` 全量重建时，交互式询问是否运行
+- **手动运行**：`python scripts/run_extraction.py --schema-update`
+- **非交互模式**：`python scripts/run_extraction.py --schema-update --yes`
+
+### 2.12 技术栈更新
 
 | 组件 | 选型 | 说明 |
 |------|------|------|
@@ -343,7 +358,7 @@ extraction:
 
 #### 准备数据
 
-将原始文档放入 `data/raw/` 目录（支持 `.md`, `.txt`, `.csv`, `.docx`, `.xlsx`, `.pptx` 及图片文件）：
+将原始文档放入 `data/raw/` 目录（支持 `.md`, `.txt`, `.csv`, `.docx`, `.xlsx`, `.pptx`, `.pdf` 及图片文件）：
 
 ```bash
 cp ~/my-research-paper.md data/raw/
@@ -607,5 +622,5 @@ python -m pytest tests/ -v
 
 ---
 
-*文档版本: v1.5.0*
-*最后更新: 2026-06-06*
+*文档版本: v1.9.3*
+*最后更新: 2026-06-13*

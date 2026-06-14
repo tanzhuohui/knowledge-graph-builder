@@ -78,10 +78,10 @@ class WikiSync:
                     src = line.split(":", 1)[1].strip()
                     if src not in result["sources"]:
                         result["sources"].append(src)
-                elif re.match(r"^\s+- .+", line):
+                elif re.match(r"^\s*-\s+", line):
                     # sources list item
-                    src = line.strip("- ").strip()
-                    if src not in result["sources"]:
+                    src = re.sub(r"^\s*-\s+", "", line).strip()
+                    if src and src not in result["sources"]:
                         result["sources"].append(src)
                 i += 1
                 continue
@@ -101,12 +101,12 @@ class WikiSync:
                 continue
 
             # Section headers
-            if line == "## 出向关系 (Outgoing)":
+            if line.startswith("## 出向关系"):
                 in_outgoing = True
                 in_incoming = False
                 i += 1
                 continue
-            if line == "## 入向关系 (Incoming)":
+            if line.startswith("## 入向关系"):
                 in_outgoing = False
                 in_incoming = True
                 i += 1

@@ -1,5 +1,5 @@
 chunking:
   strategy: "fixed"
-  chunk_size: 1500
-  overlap: 250
+  chunk_size: 3000
+  overlap: 500
   separator: "\n\n"
