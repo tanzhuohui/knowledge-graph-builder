@@ -6,9 +6,24 @@ import csv
 
 class DocumentChunker:
     IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'}
+    # 匹配代理字符（surrogate characters, U+D800-U+DFFF）
+    SURROGATE_PATTERN = re.compile(r'[\ud800-\udfff]')
 
     def __init__(self, config_path=None):
         self.config = self._load_config(config_path)
+
+    def _clean_surrogates(self, text):
+        """移除文本中的代理字符（U+D800-U+DFFF），这些字符在 UTF-8 中无效"""
+        if not isinstance(text, str):
+            return text
+        return self.SURROGATE_PATTERN.sub('', text)
+
+    def _clean_chunks(self, chunks):
+        """清理 chunks 列表中所有 text 字段的代理字符"""
+        for chunk in chunks:
+            if 'text' in chunk:
+                chunk['text'] = self._clean_surrogates(chunk['text'])
+        return chunks
 
     def _load_config(self, path):
         if path is None:
@@ -23,21 +38,22 @@ class DocumentChunker:
         """根据文件类型分块，支持 md/txt/csv/docx/xlsx/pptx/pdf/图片"""
         ext = os.path.splitext(filepath)[1].lower()
         if ext == '.csv':
-            return self.chunk_csv(filepath)
+            chunks = self.chunk_csv(filepath)
         elif ext == '.docx':
-            return self.chunk_docx(filepath)
+            chunks = self.chunk_docx(filepath)
         elif ext == '.xlsx':
-            return self.chunk_xlsx(filepath)
+            chunks = self.chunk_xlsx(filepath)
         elif ext == '.pptx':
-            return self.chunk_pptx(filepath)
+            chunks = self.chunk_pptx(filepath)
         elif ext == '.pdf':
-            return self.chunk_pdf(filepath)
+            chunks = self.chunk_pdf(filepath)
         elif ext in self.IMAGE_EXTENSIONS:
-            return self.chunk_image(filepath)
+            chunks = self.chunk_image(filepath)
         else:
             with open(filepath, "r", encoding="utf-8") as f:
                 text = f.read()
-            return self.chunk_text(text, os.path.basename(filepath))
+            chunks = self.chunk_text(text, os.path.basename(filepath))
+        return self._clean_chunks(chunks)
 
     def chunk_csv(self, filepath):
         """将 CSV 文件按行转换为文本块，每行作为一个 chunk"""
