@@ -4,6 +4,72 @@ import yaml
 import requests
 import re
 import time
+import tempfile
+from datetime import datetime
+
+
+class CheckpointManager:
+    """抽取过程断点续跑：每完成一个 chunk 立即保存，中断后下次可跳过已完成部分。"""
+
+    def __init__(self, checkpoint_path):
+        self.checkpoint_path = checkpoint_path
+        self.data = self._load()
+
+    def _load(self):
+        if os.path.exists(self.checkpoint_path):
+            with open(self.checkpoint_path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        return {"created_at": None, "total_chunks": 0, "processed": {}}
+
+    def _atomic_save(self):
+        dir_name = os.path.dirname(self.checkpoint_path) or "."
+        fd, tmp_path = tempfile.mkstemp(dir=dir_name, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.data, f, ensure_ascii=False)
+            os.replace(tmp_path, self.checkpoint_path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    def init_run(self, total_chunks):
+        if not self.data.get("created_at"):
+            self.data["created_at"] = datetime.now().isoformat()
+        self.data["total_chunks"] = total_chunks
+        self._atomic_save()
+
+    def is_done(self, chunk_id):
+        return chunk_id in self.data.get("processed", {})
+
+    def get_triple_count(self):
+        total = 0
+        for triples in self.data.get("processed", {}).values():
+            total += len(triples)
+        return total
+
+    def get_done_count(self):
+        return len(self.data.get("processed", {}))
+
+    def add_result(self, chunk_id, triples):
+        self.data.setdefault("processed", {})[chunk_id] = triples
+        self._atomic_save()
+
+    def get_all_triples(self):
+        result = []
+        for triples in self.data.get("processed", {}).values():
+            result.extend(triples)
+        return result
+
+    def clear(self):
+        if os.path.exists(self.checkpoint_path):
+            os.unlink(self.checkpoint_path)
+        self.data = {"created_at": None, "total_chunks": 0, "processed": {}}
+
+    def exists(self):
+        return os.path.exists(self.checkpoint_path) and bool(self.data.get("processed"))
 
 
 class EntityExtractor:
@@ -314,15 +380,25 @@ class EntityExtractor:
         ]
         return filtered
 
-    def extract_batch(self, chunks, vector_store=None, rag_k=3):
+    def extract_batch(self, chunks, vector_store=None, rag_k=3, checkpoint_path=None):
+        checkpoint = CheckpointManager(checkpoint_path) if checkpoint_path else None
+        if checkpoint and checkpoint.exists():
+            done_count = checkpoint.get_done_count()
+            print(f"  Found checkpoint: {done_count}/{len(chunks)} chunks done, resuming...")
+        if checkpoint:
+            checkpoint.init_run(len(chunks))
+
         all_triples = []
 
         for i, chunk in enumerate(chunks):
+            if checkpoint and checkpoint.is_done(chunk["id"]):
+                print(f"  Skipping chunk {i+1}/{len(chunks)}: {chunk['id']} (already done)")
+                continue
+
             print(f"  Extracting chunk {i+1}/{len(chunks)}: {chunk['id']}")
             related_contexts = None
             if vector_store is not None:
                 related_contexts = vector_store.query(chunk["text"], k=rag_k)
-                # 排除自身
                 related_contexts = [rc for rc in related_contexts if rc["chunk"]["id"] != chunk["id"]]
                 if related_contexts:
                     print(f"    → RAG context: {len(related_contexts)} similar chunk(s)")
@@ -330,7 +406,13 @@ class EntityExtractor:
                 triples = self.extract(chunk["text"], chunk["id"], related_contexts,
                                        image_path=chunk.get("image_path"))
                 all_triples.extend(triples)
+                if checkpoint:
+                    checkpoint.add_result(chunk["id"], triples)
             except Exception as e:
                 print(f"  ERROR on chunk {chunk['id']}: {e}")
+
+        if checkpoint:
+            all_triples = checkpoint.get_all_triples()
+            checkpoint.clear()
 
         return all_triples

@@ -87,7 +87,7 @@ knowledge-graph-builder/
 │
 ├── src/
 │   ├── chunker.py               # 文档分块 (fixed / sliding_window / csv)
-│   ├── extractor.py             # LLM 实体关系抽取 (lmstudio / ollama)
+│   ├── extractor.py             # LLM 实体关系抽取 (lmstudio / ollama) + 抽取断点续跑 (CheckpointManager)
 │   ├── graph_builder.py         # NetworkX 有向图构建
 │   ├── resolver.py              # 实体对齐与消歧 (Levenshtein + LLM)
 │   ├── inferencer.py            # 图推理 (PageRank、社区、传递推理)
@@ -102,7 +102,8 @@ knowledge-graph-builder/
 │   ├── raw/                     # 原始文档 (.md / .txt / .csv / .docx / .xlsx / .pptx / .pdf / feishu_images)
 │   ├── chunks/                  # 分块后的文本
 │   ├── triples/                 # 抽取的三元组 (JSON)
-│   │   └── incremental_state.json  # [NEW] 增量状态快照
+│   │   ├── incremental_state.json  # [NEW] 增量状态快照
+│   │   └── extraction_checkpoint.json  # [NEW] 抽取断点续跑中间状态
 │   ├── graphs/                  # 导出的图文件
 │   └── wiki/                    # 人类可读知识库 (Markdown)
 │
@@ -139,6 +140,7 @@ knowledge-graph-builder/
 - 支持 **LMStudio** 和 **Ollama** 两种本地 LLM provider
 - 使用结构化 Prompt 引导 LLM 输出 JSON 数组
 - **视觉模型支持**：通过 `config/llm_config.yaml` 中的 `vision_model` 字段配置（如 `qwen-vl-max`），自动对图片 chunk 调用多模态 API（base64 编码 + OpenAI 兼容格式 / Ollama images 字段）
+- **抽取断点续跑**：`CheckpointManager` 类每完成一个 chunk 立即原子写入 checkpoint 文件，中断后下次运行自动跳过已完成部分（详见 2.2.13）
 - 输出格式：`{"subject", "subject_type", "relation", "object", "object_type", "confidence", "source_text"}`
 - 内置重试机制 (exponential backoff) 和置信度过滤
 
@@ -234,7 +236,7 @@ knowledge-graph-builder/
 | 修改置信度值 | 更新边置信度 |
 | 修改 `**类型**` 字段 | 更新节点类型 |
 
-#### 2.2.10 飞书同步插件 (`sync_feishu.py`)
+#### 2.2.11 飞书同步插件 (`sync_feishu.py`)
 
 针对企业知识库的自动化同步插件，支持将飞书 (Feishu/Lark) 知识库无缝转为本地 Markdown。
 
@@ -252,6 +254,33 @@ knowledge-graph-builder/
 **注意事项：**
 - 当前使用的 `gemma-4-e4b-it` 为纯文本模型，无法解析图片中的视觉信息。
 - 如需完全解析图片内容，建议后续升级为多模态模型（如 Qwen-VL）。
+
+#### 2.2.12 抽取断点续跑 (`extractor.py:CheckpointManager`) — [NEW]
+
+抽取过程每完成一个 chunk 立即保存中间结果，中断后下次运行自动跳过已完成部分。
+
+**工作原理：**
+1. 启动抽取时创建 `CheckpointManager`，初始化 `data/triples/extraction_checkpoint.json`
+2. 每完成一个 chunk 的 LLM 抽取，立即原子写入 checkpoint（`tempfile + os.replace`，防崩溃损坏）
+3. 下次运行时检测到 checkpoint 文件，打印 `Found checkpoint: X/Y chunks done, resuming...`，跳过已完成 chunk
+4. 全部 chunk 完成后自动删除 checkpoint 文件
+
+**Checkpoint 文件格式：**
+```json
+{
+  "created_at": "2026-07-10T14:30:00",
+  "total_chunks": 500,
+  "processed": {
+    "chunk_abc123": [{"subject": "...", "relation": "...", ...}],
+    "chunk_def456": [...]
+  }
+}
+```
+
+**适用场景：**
+- 大规模文档抽取（数百个 chunk），单次运行耗时数小时
+- 网络不稳定或 LLM 服务偶发中断
+- 增量模式下新增/修改文件较多时
 
 ### 2.3 主流程
 
@@ -622,5 +651,5 @@ python -m pytest tests/ -v
 
 ---
 
-*文档版本: v1.9.3*
-*最后更新: 2026-06-13*
+*文档版本: v1.10.0*
+*最后更新: 2026-07-10*

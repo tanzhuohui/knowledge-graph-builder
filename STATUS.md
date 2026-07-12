@@ -1,7 +1,7 @@
 # Knowledge Graph Builder - 开发进度记录
 
-> 最后更新: 2026-06-13
-> 当前版本: v1.9.3
+> 最后更新: 2026-07-10
+> 当前版本: v1.10.0
 
 ---
 
@@ -66,6 +66,12 @@
 - [x] **`visualizer.py:export_json` 健壮性**: `json.dump` 增加 `default=str` 兜底，防止未知可序列化对象崩溃。
 - [x] **回归测试**: 新增 3 项测试 (`test_export_graphml_with_relations_list_attribute`、`test_export_gexf_with_relations_list_attribute`、`test_export_does_not_mutate_original_graph`)，直接重现用户报告场景。
 - [x] **完整模块覆盖**: 13/13 源模块均有测试覆盖（之前覆盖率 7/13 = 54%）。
+
+### 1.12 抽取断点续跑 (v1.10.0)
+- [x] **抽取过程自动保存中间结果** (`src/extractor.py`): 新增 `CheckpointManager` 类，每完成一个 chunk 立即原子写入 `data/triples/extraction_checkpoint.json`，中断后下次运行自动跳过已完成部分。
+- [x] **`extract_batch` 支持 checkpoint** (`src/extractor.py`): 公开 API `extract_batch()` 新增 `checkpoint_path` 参数，传入即启用断点续跑。
+- [x] **主流程接入 checkpoint** (`scripts/run_extraction.py`): 增量路径和全量路径均接入 `CheckpointManager`，启动时检测已有 checkpoint 并恢复，成功完成后自动清除。
+- [x] **原子写入防损坏**: 使用 `tempfile.mkstemp` + `os.replace` 确保写入过程中崩溃不会损坏 checkpoint 文件。
 
 ### 1.4 插件与扩展
 - [x] **飞书同步**: 自动拉取飞书知识库并转 Markdown (`scripts/sync_feishu.py`)

@@ -15,7 +15,7 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
 from src.chunker import DocumentChunker
-from src.extractor import EntityExtractor
+from src.extractor import EntityExtractor, CheckpointManager
 from src.resolver import EntityResolver
 from src.graph_builder import GraphBuilder
 from src.inferencer import GraphInferencer
@@ -290,11 +290,21 @@ def main():
 
         # 仅对新 chunks 做 LLM 抽取
         if new_chunks:
+            checkpoint_path = os.path.join(triples_dir, "extraction_checkpoint.json")
+            checkpoint = CheckpointManager(checkpoint_path)
+            if checkpoint.exists():
+                done_count = checkpoint.get_done_count()
+                print(f"  Found checkpoint: {done_count}/{len(new_chunks)} chunks done, resuming...")
+            checkpoint.init_run(len(new_chunks))
+
             extractor = EntityExtractor()
             base_idx = len(all_triples)
             new_triples = []
 
             for i, chunk in enumerate(new_chunks):
+                if checkpoint.is_done(chunk["id"]):
+                    print(f"  Skipping chunk {i+1}/{len(new_chunks)}: {chunk['id']} (already done)")
+                    continue
                 print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
                 related_contexts = None
                 if vector_store:
@@ -306,16 +316,28 @@ def main():
                     triples = extractor.extract(chunk["text"], chunk["id"], related_contexts,
                                                image_path=chunk.get("image_path"))
                     new_triples.extend(triples)
+                    checkpoint.add_result(chunk["id"], triples)
                 except Exception as e:
                     print(f"  ERROR on chunk {chunk['id']}: {e}")
 
-            all_triples.extend(new_triples)
+            all_triples.extend(checkpoint.get_all_triples())
             print(f"  New triples extracted: {len(new_triples)}")
+            checkpoint.clear()
         else:
             print("  No new chunks to extract")
     else:
+        checkpoint_path = os.path.join(triples_dir, "extraction_checkpoint.json")
+        checkpoint = CheckpointManager(checkpoint_path)
+        if checkpoint.exists():
+            done_count = checkpoint.get_done_count()
+            print(f"  Found checkpoint: {done_count}/{len(new_chunks)} chunks done, resuming...")
+        checkpoint.init_run(len(new_chunks))
+
         extractor = EntityExtractor()
         for i, chunk in enumerate(new_chunks):
+            if checkpoint.is_done(chunk["id"]):
+                print(f"  Skipping chunk {i+1}/{len(new_chunks)}: {chunk['id']} (already done)")
+                continue
             print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
             related_contexts = None
             if vector_store:
@@ -327,8 +349,12 @@ def main():
                 triples = extractor.extract(chunk["text"], chunk["id"], related_contexts,
                                            image_path=chunk.get("image_path"))
                 all_triples.extend(triples)
+                checkpoint.add_result(chunk["id"], triples)
             except Exception as e:
                 print(f"  ERROR on chunk {chunk['id']}: {e}")
+
+        all_triples = checkpoint.get_all_triples()
+        checkpoint.clear()
 
     # 保存全量三元组
     triples_output = os.path.join(triples_dir, "all_triples.json")

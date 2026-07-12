@@ -1,6 +1,6 @@
 # LLM Knowledge Graph Builder
 
-> 项目版本: v1.9.3 | 最后更新: 2026-06-13
+> 项目版本: v1.10.0 | 最后更新: 2026-07-10
 
 基于大语言模型的知识图谱构建工具。从文档中自动抽取实体和关系，构建结构化知识图谱，并自动编译为可读的 Markdown Wiki。支持**增量更新**和**双向同步**（Obsidian ↔ Graph）。
 
@@ -74,7 +74,8 @@ knowledge-graph-builder/
 │   ├── raw/                     # 放入原始文档 (.md / .txt / .csv / .docx / .xlsx / .pptx / .pdf)
 │   ├── chunks/                  # 分块输出
 │   ├── triples/                 # 抽取的三元组
-│   │   └── incremental_state.json  # 增量状态快照
+│   │   ├── incremental_state.json  # 增量状态快照
+│   │   └── extraction_checkpoint.json  # 抽取断点续跑中间状态
 │   ├── graphs/                  # 最终图谱文件
 │   └── wiki/                    # 人类可读知识库 (Markdown)
 ├── scripts/
@@ -155,6 +156,25 @@ python scripts/run_extraction.py --full
 2. 运行时对比哈希，识别新增/修改/删除/未变四类状态
 3. 仅对变更文件调用 LLM，未变文件直接复用
 4. 状态保存在 `data/triples/incremental_state.json`
+
+## 抽取断点续跑
+
+抽取过程（Step 2）每完成一个 chunk 立即保存中间结果。如果中途断开（网络中断、LLM 服务重启等），下次运行自动从断点恢复，无需重新抽取已完成的部分。
+
+**工作原理：**
+1. 每完成一个 chunk，立即原子写入 `data/triples/extraction_checkpoint.json`
+2. 中断后再次运行，自动检测到 checkpoint 并跳过已完成 chunk
+3. 全部完成后自动删除 checkpoint 文件
+
+**示例输出：**
+```
+[2/9] Extracting entity-relation triples...
+  Found checkpoint: 150/500 chunks done, resuming...
+  Skipping chunk 1/500: chunk_abc (already done)
+  Skipping chunk 2/500: chunk_def (already done)
+  ...
+  Extracting chunk 151/500: chunk_xyz
+```
 
 ## Web UI 浏览与编辑
 
