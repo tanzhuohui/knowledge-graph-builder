@@ -343,7 +343,7 @@ class WikiBuilder:
                                 sources.add(parts[0])
         return sorted(sources)
 
-    def compile(self):
+    def compile(self, resume=True, force=False):
         os.makedirs(self.entities_dir, exist_ok=True)
         nodes = list(self.graph.nodes())
         valid_nodes = [n for n in nodes if not self._is_junk_entity(n)]
@@ -351,16 +351,51 @@ class WikiBuilder:
         print(f"  Compiling {len(valid_nodes)} valid entities (skipped {skipped} junk)...")
         print(f"  Using {self.max_workers} concurrent workers...")
 
+        # 断点续跑：记录已生成页面的实体名，崩溃/断连后重跑可跳过已完成部分
+        checkpoint_path = os.path.join(self.output_dir, ".wiki_checkpoint.json")
+        done = set()
+        if resume and not force and os.path.exists(checkpoint_path):
+            try:
+                with open(checkpoint_path, "r", encoding="utf-8") as f:
+                    done = set(json.load(f))
+                if done:
+                    print(f"  [续跑] 已加载 {len(done)} 个已完成页面，将从断点继续")
+            except Exception:
+                done = set()
+        if force and os.path.exists(checkpoint_path):
+            try:
+                os.remove(checkpoint_path)
+            except Exception:
+                pass
+
         entity_pages = []
+        _completed = 0
+
+        def _save_cp():
+            try:
+                with open(checkpoint_path, "w", encoding="utf-8") as f:
+                    json.dump(sorted(done), f)
+            except Exception:
+                pass
+
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             future_map = {executor.submit(self._generate_entity_page, name): name for name in valid_nodes}
             for i, future in enumerate(concurrent.futures.as_completed(future_map), start=1):
                 entity_name = future_map[future]
+                filename = self._safe_filename(entity_name)
+                filepath = os.path.join(self.entities_dir, f"{filename}.md")
+                if entity_name in done:
+                    # 续跑：跳过已生成页面
+                    entity_pages.append({
+                        "name": entity_name, "filename": filename,
+                        "type": "", "filepath": filepath,
+                    })
+                    if i % 50 == 0 or i == len(valid_nodes):
+                        print(f"    Resumed (skip) {i}/{len(valid_nodes)} (done {len(done)})")
+                    continue
                 try:
                     page_content, entity_type = future.result()
-                    filename = self._safe_filename(entity_name)
-                    filepath = os.path.join(self.entities_dir, f"{filename}.md")
                     with open(filepath, "w", encoding="utf-8") as f:
                         f.write(page_content)
                     entity_pages.append({
@@ -369,10 +404,17 @@ class WikiBuilder:
                         "type": entity_type,
                         "filepath": filepath,
                     })
+                    done.add(entity_name)
+                    _completed += 1
+                    if _completed % 100 == 0:
+                        _save_cp()
                     if i % 10 == 0 or i == len(valid_nodes):
-                        print(f"    Completed {i}/{len(valid_nodes)}")
+                        print(f"    Completed {i}/{len(valid_nodes)} (new {_completed})")
                 except Exception as e:
                     print(f"    ERROR on {entity_name}: {e}")
+        _save_cp()
+        if done:
+            print(f"  Wiki checkpoint saved: {len(done)} pages done")
 
         print(f"  Generating index.md...")
         index_content = self._generate_index(entity_pages)

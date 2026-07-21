@@ -1,7 +1,7 @@
 # Knowledge Graph Builder - 开发进度记录
 
-> 最后更新: 2026-07-10
-> 当前版本: v1.10.0
+> 最后更新: 2026-07-21
+> 当前版本: v1.11.0
 
 ---
 
@@ -73,6 +73,14 @@
 - [x] **主流程接入 checkpoint** (`scripts/run_extraction.py`): 增量路径和全量路径均接入 `CheckpointManager`，启动时检测已有 checkpoint 并恢复，成功完成后自动清除。
 - [x] **原子写入防损坏**: 使用 `tempfile.mkstemp` + `os.replace` 确保写入过程中崩溃不会损坏 checkpoint 文件。
 
+### 1.13 实体消歧稳态与可续跑 (v1.11.0)
+- [x] **Step-3 进度输出** (`resolver.py`): `resolve()` 现在打印逐 500 实体进度 `Resolving entities: X/Y (pct%) unique=.. ambiguous=..`、完成行 `DONE ...`、进入批量消歧前的 `Batch disambiguating N ambiguous entities via LLM...`、以及分片进度 `Disambiguating: done/total (pct%)`。
+- [x] **批量消歧分片** (`resolver.py`): 之前把全部 ambiguous 实体（可达数千，如 6901）塞进同一次 LLM 请求，prompt 过大导致 read timeout。现按 `batch_chunk`（默认 60，可由 `llm.disambig_chunk_size` 配置）切片，每片一次小请求，远在超时内返回。
+- [x] **尊重配置超时** (`resolver.py`): 之前 `_call_llm_raw` / `_ask_*` 硬编码 `timeout=30/15`，忽略了 `config/llm_config.yaml` 的 `timeout: 600`。现统一读取 `llm.timeout` 存入 `self.llm_timeout`，所有 LLM 调用均使用。
+- [x] **可续跑的消歧缓存** (`resolver.py`): 新增 `data/triples/_disambig_cache.json`（结构 `{"model": ..., "decisions": {name: canonical}}`）。每片处理完即原子写盘（先 `.tmp` 再 `os.replace`）；重跑/崩溃后已裁决实体直接复用，0 重复 LLM 调用。按模型名隔离，更换 `llm.model` 自动失效重算。
+- [x] **分片批量失败降级**: 单片批量 LLM 调用失败 → 该片的逐条单点 `_ask_llm`（自带 3 次重试 + 配置超时），不再让单次超时打挂整轮。
+- [x] **回归测试**: 离线 mock LLM 验证分片（14 个 ambiguous → 2 次调用）与缓存复用（重跑 0 次调用）；`pytest` 121 passed, 1 skipped。
+
 ### 1.4 插件与扩展
 - [x] **飞书同步**: 自动拉取飞书知识库并转 Markdown (`scripts/sync_feishu.py`)
 - [x] **独立推理**: 支持对已有图谱运行分析脚本 (`scripts/run_inference.py`)
@@ -89,7 +97,7 @@
 - **视觉模型**: `qwen-vl-max` (通过 `vision_model` 配置)
 - **API 地址**: `https://dashscope.aliyuncs.com/compatible-mode/v1`
 - **主要依赖**: `networkx`, `pyyaml`, `requests`, `python-Levenshtein`, `python-docx`, `openpyxl`, `python-pptx`, `pypdf`, `flask`, `numpy`
-- **测试总数**: 116 passed (0 failed) · 覆盖 13/13 源模块
+- **测试总数**: 121 passed (0 failed) · 覆盖 13/13 源模块
 
 ---
 

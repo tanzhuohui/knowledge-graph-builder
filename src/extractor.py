@@ -178,12 +178,15 @@ class EntityExtractor:
         return prompt_body
 
     def _call_llm(self, prompt, max_retries=3):
-        provider = self.llm_config["llm"].get("provider", "ollama")
+        provider = self.llm_config["llm"].get("provider", "ollama").lower()
+        if provider == "ollama":
+            return self._call_ollama(prompt, max_retries)
         if provider == "lmstudio":
             return self._call_lmstudio(prompt, max_retries)
-        return self._call_ollama(prompt, max_retries)
+        # openai / dashscope / 任意 OpenAI 兼容端点 统一走 /chat/completions
+        return self._call_openai(prompt, max_retries)
 
-    def _call_lmstudio(self, prompt, max_retries=3):
+    def _call_openai(self, prompt, max_retries=3):
         base_url = self.llm_config["llm"]["base_url"].rstrip("/")
         api_key = self.llm_config["llm"].get("api_key", "")
         model = self.llm_config["llm"]["model"]
@@ -197,7 +200,6 @@ class EntityExtractor:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": self.llm_config["llm"].get("temperature", 0),
-            "chat_template_kwargs":{"enable_thinking":False},
         }
 
         for attempt in range(max_retries):
@@ -216,6 +218,61 @@ class EntityExtractor:
                     time.sleep(2 ** attempt)
                 else:
                     raise
+
+    def _call_lmstudio(self, prompt, max_retries=3):
+        base_url = self.llm_config["llm"]["base_url"].rstrip("/")
+        api_key = self.llm_config["llm"].get("api_key", "")
+        model = self.llm_config["llm"]["model"]
+        timeout = self.llm_config["llm"].get("timeout", 120)
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": self.llm_config["llm"].get("temperature", 0),
+        }
+        # chat_template_kwargs 仅对支持"思考"(thinking)的模型有意义
+        # （如 Qwen3 / Gemma 等推理模型），关闭思考可稳定输出结构化 JSON。
+        # 其他模型（含部分 OpenAI 兼容端点）传此字段可能报错，故按模型名判断后再加入。
+        if self._is_thinking_model(model):
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+
+        for attempt in range(max_retries):
+            try:
+                resp = requests.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                    timeout=timeout,
+                )
+                resp.raise_for_status()
+                return resp.json()["choices"][0]["message"]["content"]
+            except Exception as e:
+                print(f"  LLM call attempt {attempt+1}/{max_retries} failed: {e}")
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)
+                else:
+                    raise
+
+    @staticmethod
+    def _is_thinking_model(model):
+        """判断模型是否属于需要关闭 thinking 的推理模型家族。
+
+        这些模型在 LMStudio 等后端下若开启 thinking 会输出大量推理链，
+        干扰结构化 JSON 抽取；关闭后可稳定输出。其它模型（Llama、Mistral、
+        部分 OpenAI 兼容端点）不支持该字段，传了反而报错，故默认不加。
+        """
+        m = (model or "").lower()
+        return any(k in m for k in (
+            "qwen3", "qwen-3", "qwq",
+            "gemma",
+            "deepseek-r1", "r1",
+            "glm-z1", "glm4.5",
+            "hunyuan", "thinking", "reasoning",
+        ))
 
     def _call_ollama(self, prompt, max_retries=3):
         model = self.llm_config["llm"]["model"]
@@ -359,7 +416,13 @@ class EntityExtractor:
                     return json.loads(raw_text[start:i + 1])
         raise ValueError(f"Unbalanced brackets in response: {raw_text[:200]}")
 
-    def extract(self, text, chunk_id="unknown", related_contexts=None, image_path=None):
+    def extract(self, text, chunk_id="unknown", related_contexts=None, image_path=None, low_conf_out=None):
+        """抽取三元组。
+
+        - 置信度 >= threshold 的三元组进入主结果；
+        - 置信度 < threshold 的三元组不再被静默丢弃，若传入 low_conf_out（列表），
+          会被归集进去，供人工复核（见 run_extraction 导出 low_confidence.json）。
+        """
         if image_path:
             prompt = self._build_vision_prompt(text, related_contexts)
             raw = self._call_vision_llm(prompt, image_path)
@@ -374,13 +437,16 @@ class EntityExtractor:
         confidence_threshold = self.llm_config.get("extraction", {}).get(
             "confidence_threshold", 0.7
         )
-        filtered = [
-            t for t in triples
-            if t.get("confidence", 0) >= confidence_threshold
-        ]
+        filtered = []
+        for t in triples:
+            conf = t.get("confidence", 0)
+            if conf >= confidence_threshold:
+                filtered.append(t)
+            elif low_conf_out is not None:
+                low_conf_out.append(t)
         return filtered
 
-    def extract_batch(self, chunks, vector_store=None, rag_k=3, checkpoint_path=None):
+    def extract_batch(self, chunks, vector_store=None, rag_k=3, checkpoint_path=None, low_confidence_path=None):
         checkpoint = CheckpointManager(checkpoint_path) if checkpoint_path else None
         if checkpoint and checkpoint.exists():
             done_count = checkpoint.get_done_count()
@@ -389,6 +455,7 @@ class EntityExtractor:
             checkpoint.init_run(len(chunks))
 
         all_triples = []
+        low_conf = []
 
         for i, chunk in enumerate(chunks):
             if checkpoint and checkpoint.is_done(chunk["id"]):
@@ -404,7 +471,8 @@ class EntityExtractor:
                     print(f"    → RAG context: {len(related_contexts)} similar chunk(s)")
             try:
                 triples = self.extract(chunk["text"], chunk["id"], related_contexts,
-                                       image_path=chunk.get("image_path"))
+                                       image_path=chunk.get("image_path"),
+                                       low_conf_out=low_conf)
                 all_triples.extend(triples)
                 if checkpoint:
                     checkpoint.add_result(chunk["id"], triples)
@@ -413,6 +481,15 @@ class EntityExtractor:
 
         if checkpoint:
             all_triples = checkpoint.get_all_triples()
-            checkpoint.clear()
+            # 仅当所有 chunk 都成功完成才清空断点；
+            # 若有 chunk 报错，保留断点以便下次从中断处续跑。
+            if checkpoint.get_done_count() == len(chunks):
+                checkpoint.clear()
+
+        if low_confidence_path and low_conf:
+            os.makedirs(os.path.dirname(low_confidence_path) or ".", exist_ok=True)
+            with open(low_confidence_path, "w", encoding="utf-8") as f:
+                json.dump(low_conf, f, ensure_ascii=False, indent=2)
+            print(f"  Exported {len(low_conf)} low-confidence triple(s) → {low_confidence_path}")
 
         return all_triples

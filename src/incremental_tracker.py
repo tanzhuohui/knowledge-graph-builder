@@ -83,3 +83,14 @@ class IncrementalTracker:
 
     def is_first_run(self):
         return len(self.state.get("files", {})) == 0
+
+    def get_config_fingerprint(self):
+        """读取上次保存的配置指纹（schema/模型/prompt 版本），无则返回 None"""
+        return self.state.get("config_fingerprint")
+
+    def set_config_fingerprint(self, fingerprint):
+        """写入当前配置指纹，供下次运行比对是否失效"""
+        self.state["config_fingerprint"] = fingerprint
+
+    def clear_config_fingerprint(self):
+        self.state.pop("config_fingerprint", None)

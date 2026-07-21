@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "knowledge-graph-builder"
+version = "1.10.0"
+description = "从文档/网页/Markdown 抽取实体关系，构建可编辑、可双向同步 Wiki 的知识图谱"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "tanzhuohui" }]
+keywords = ["knowledge-graph", "kg", "llm", "extraction", "rag"]
+
+# 版本约束带「上界」：保证可复现，且大版本升级不会在不通知的情况下破坏构建。
+dependencies = [
+    "pyyaml>=6.0,<7.0",
+    "networkx>=3.0,<4.0",
+    "requests>=2.28,<3.0",
+    "python-Levenshtein>=0.20,<1.0",
+    "python-docx>=1.1,<2.0",
+    "openpyxl>=3.1,<4.0",
+    "python-pptx>=0.6,<2.0",
+    "pypdf>=4.0,<7.0",
+    "flask>=3.0,<4.0",
+    "numpy>=1.24,<3.0",
+]
+
+[project.optional-dependencies]
+# 评估基线若未来需要额外度量可装此组
+eval = ["scikit-learn>=1.0"]

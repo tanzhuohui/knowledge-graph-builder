@@ -1,0 +1,48 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# ===== 测试 / 工具缓存 =====
+.pytest_cache/
+.cache/
+.mypy_cache/
+.ruff_cache/
+
+# ===== 生成的产物（无需入库） =====
+data/graphs/
+data/wiki/
+data/chunks/
+data/triples/
+
+# 保留 data/raw/（原始输入文档）与 data/.gitkeep 由你自行管理
+
+# ===== 备份文件 =====
+*.bak
+*.tmp
+*.swp
+
+# ===== 含密钥 / 本地配置（上传版本请改用不带 key 的模板） =====
+config/llm_config.yaml
+config/llm_config.yaml.bak
+config/llm_config_qwen.yaml
+config/feishu_config.yaml
+config/chunking_config.yaml.bak
+
+# 保留：config/schema.json（无密钥）、config/chunking_config.yaml（无密钥）
+
+# ===== 环境 / 虚拟环境 =====
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# ===== 编辑器 / 系统 =====
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

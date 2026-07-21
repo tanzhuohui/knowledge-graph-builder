@@ -10,6 +10,8 @@ import json
 import glob
 import time
 import copy
+import hashlib
+import yaml
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
@@ -28,6 +30,56 @@ from src.vector_store import VectorStore
 from src.schema_analyzer import SchemaAnalyzer
 
 
+class _Tee:
+    """同时将输出写到多个流的 tee，用于把命令行输出同时落盘到日志文件。
+
+    每次 write 后立即 flush，因此即使进程被 Ctrl+C 中断，
+    日志文件也已包含到中断点为止的全部输出，便于定位问题。
+    """
+
+    def __init__(self, *streams):
+        self._streams = list(streams)
+
+    def write(self, data):
+        for s in self._streams:
+            try:
+                s.write(data)
+                s.flush()
+            except Exception:
+                pass
+
+    def flush(self):
+        for s in self._streams:
+            try:
+                s.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        return False
+
+
+def _setup_logging():
+    """初始化运行日志：把所有 print 同时写入 logs/run_<时间戳>.log。"""
+    log_dir = os.path.join(BASE_DIR, "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    log_path = os.path.join(log_dir, f"run_{ts}.log")
+    log_file = open(log_path, "w", encoding="utf-8")
+    sys.stdout = _Tee(sys.stdout, log_file)
+    return log_path
+
+
+def _log_header(log_path, args):
+    print("# ===== LLM Knowledge Graph Builder 运行日志 =====")
+    print(f"# 时间:   {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"# 日志:   {log_path}")
+    print(f"# 命令:   python {' '.join(sys.argv)}")
+    print(f"# CWD:    {os.getcwd()}")
+    print(f"# Python: {sys.version.split()[0]}")
+    print(f"# 参数:   {vars(args)}")
+
+
 def _chunk_suffix(filepath):
     """返回 chunk 文件后缀"""
     base = os.path.basename(filepath)
@@ -36,6 +88,41 @@ def _chunk_suffix(filepath):
         if base.endswith(ext):
             return base[: -len(ext)] + "_chunks.json"
     return base + "_chunks.json"
+
+
+# 抽取/prompt 发生不兼容变更时递增此版本号，强制全量重抽
+EXTRACTION_PROMPT_VERSION = "1"
+
+
+def compute_config_fingerprint():
+    """基于 模型名 + vision 模型 + provider + prompt 版本 计算指纹。
+
+    用于增量模式：当 *抽取行为本身* 发生变化（换模型 / 换后端 /
+    prompt 版本号递增）时，指纹改变，下次运行强制全量重建，
+    避免新旧三元组是用不同模型抽出的、不可比。
+
+    注意：刻意 **不** 把 schema.json 内容纳入指纹。原因——SchemaAnalyzer
+    会在运行途中按需改写 schema.json，若纳入指纹则每次运行后指纹都会变，
+    下次永远判定为“配置已变更”而强制全量，增量模式形同虚设。
+    schema 的演进通过“文件哈希 + 新/修改文件重新抽取”自然覆盖，
+    无需靠指纹触发全量。
+    """
+    h = hashlib.sha256()
+
+    llm_path = os.path.join(BASE_DIR, "config", "llm_config.yaml")
+    try:
+        with open(llm_path, "r", encoding="utf-8") as f:
+            llm_cfg = yaml.safe_load(f) or {}
+        llm = llm_cfg.get("llm", {})
+        h.update(f"model={llm.get('model', '')};".encode("utf-8"))
+        h.update(f"vision={llm.get('vision_model', llm.get('model', ''))};".encode("utf-8"))
+        h.update(f"provider={llm.get('provider', '')};".encode("utf-8"))
+    except Exception:
+        # 读取失败时纳入不稳定指纹，宁可多抽一次
+        h.update(b"llm_config_unreadable")
+
+    h.update(f"prompt={EXTRACTION_PROMPT_VERSION}".encode("utf-8"))
+    return h.hexdigest()
 
 
 def load_existing_graph():
@@ -106,7 +193,13 @@ def main():
     parser.add_argument("--rag", action="store_true", help="启用向量检索增强抽取（RAG上下文补充）")
     parser.add_argument("--schema-update", action="store_true", help="根据文档内容分析并更新 schema.json")
     parser.add_argument("--yes", action="store_true", help="自动确认所有交互提示（非交互模式）")
+    parser.add_argument("--rebuild", action="store_true",
+                       help="从原始三元组完整重建图谱与 Wiki（含 LLM 消歧与 Wiki 生成，覆盖 No-op 续建）")
     args = parser.parse_args()
+
+    # ---- 初始化运行日志（同时落盘，便于回溯与定位中断点）----
+    log_path = _setup_logging()
+    _log_header(log_path, args)
 
     print("=" * 60)
     print("  LLM Knowledge Graph Builder")
@@ -174,7 +267,17 @@ def main():
     # ---- 增量判断 ----
     new_files, modified_files, deleted_files, unchanged_files = tracker.scan(all_files)
 
-    if args.full or tracker.is_first_run():
+    # 配置指纹（模型/prompt 版本）变化则放弃增量，强制全量重建。
+    # 注意：遗留状态里的指纹为 None（升级前无指纹机制）时，视为“未知/未记录”，
+    # 【不】强制全量，避免一次毁灭性重抽；仅当已有真实指纹且与当前不一致时才触发全量。
+    current_fp = compute_config_fingerprint()
+    stored_fp = tracker.get_config_fingerprint()
+    config_changed = (stored_fp is not None) and (not tracker.is_first_run()) and current_fp != stored_fp
+    print(f"# [config] fingerprint={current_fp[:12]}... stored={str(stored_fp)[:12] if stored_fp else 'None'} config_changed={config_changed}")
+
+    if args.full or tracker.is_first_run() or config_changed:
+        if config_changed and not args.full and not tracker.is_first_run():
+            print("\n>>> 配置已变更（schema / 模型 / prompt 版本），放弃增量、强制全量重建")
         print("\n>>> 全量模式：处理所有文档")
         files_to_process = all_files
         incremental_mode = False
@@ -194,6 +297,102 @@ def main():
 
         if not files_to_process and not deleted_files:
             print("  无文档变更")
+
+    # ---- No-op / 续建 判定（基于“新鲜度”，而非仅“是否存在”）----
+    # 背景：今早那次运行抽出 29186 条三元组(all_triples.json, 7/20)，却在建图前中断；
+    # 而 knowledge_graph.json / resolved_triples.json / wiki 仍停在 7/8。
+    # 原 No-op 只查“存在且非空”，旧图谱被当成“最新”而跳过建图——
+    # 即“未能继续中断前的任务”的根因。
+    # 修复原则：
+    #   1) 所有产物均较三元组更新 → 真正无事可做 → No-op（0 LLM）。
+    #   2) 产物过期但无文档变更：
+    #        - 默认（无 --rebuild）：复用既有 resolved_triples.json 本地重建图谱（0 LLM，安全）。
+    #        - 显式 --rebuild：从原始 29186 三元组完整重建（含 LLM 消歧 + Wiki，数千次调用）。
+    graph_json    = os.path.join(graphs_dir, "knowledge_graph.json")
+    triples_json  = os.path.join(triples_dir, "all_triples.json")
+    resolved_json = os.path.join(triples_dir, "resolved_triples.json")
+    wiki_index    = os.path.join(wiki_dir, "index.md")
+    insights_json = os.path.join(graphs_dir, "insights.json")
+
+    have_graph    = os.path.exists(graph_json)    and os.path.getsize(graph_json)    > 0
+    have_triples  = os.path.exists(triples_json)  and os.path.getsize(triples_json)  > 0
+    have_resolved = os.path.exists(resolved_json) and os.path.getsize(resolved_json) > 0
+    have_wiki     = os.path.exists(wiki_index)    and os.path.getsize(wiki_index)    > 0
+    have_insights = os.path.exists(insights_json) and os.path.getsize(insights_json) > 0
+
+    def _mt(p):
+        return os.path.getmtime(p) if os.path.exists(p) else 0.0
+
+    graph_stale    = have_graph    and _mt(graph_json)    < _mt(triples_json)
+    resolved_stale = have_resolved and _mt(resolved_json) < _mt(triples_json)
+    wiki_stale     = have_wiki     and _mt(wiki_index)    < _mt(graph_json)
+    insights_stale = have_insights and _mt(insights_json) < _mt(graph_json)
+    any_stale = graph_stale or resolved_stale or wiki_stale or insights_stale
+
+    no_doc_change = (incremental_mode and not args.full and not args.schema_update
+                     and not files_to_process and not deleted_files)
+
+    if no_doc_change:
+        if have_graph and have_triples and have_wiki and have_resolved and have_insights and not any_stale:
+            # 真正无事可做
+            n_triples = 0
+            try:
+                n_triples = len(json.load(open(triples_json, encoding="utf-8")))
+            except Exception:
+                pass
+            print("\n>>> No-op 早退：无新增/修改/删除文件，且所有产物均较三元组更新")
+            print(f"    复用 {n_triples} 条已有三元组与既有图谱/知识库，跳过全部 9 步处理。")
+            print(f"    本次 LLM 调用：0 次。如需强制重建，请加 --full 或 --rebuild。")
+            if tracker.get_config_fingerprint() != current_fp:
+                tracker.set_config_fingerprint(current_fp)
+                tracker.save()
+            print(f"{'=' * 60}")
+            return
+
+        if args.rebuild:
+            # —— Option B：从原始三元组完整重建（忠实续建今早中断的任务）——
+            print("\n>>> --rebuild：从原始三元组(29186)完整重建图谱 + Wiki（忠实续建今早中断的任务）")
+            print("    ⚠️ 将执行实体消歧(LLM) 与 Wiki 生成(每实体一次 LLM，约数千次调用)。")
+            print("    请确保 LLM 连接可用；Wiki 支持断点续跑（已生成页面自动跳过）。")
+            print("    本次跳过抽取（无文档变更，0 次抽取 LLM），直接进入 解析→建图→推理→Wiki。")
+            # 不 return：继续往下走正常流程；new_chunks 为空 → 抽取 0 次 LLM，
+            # 随后 resolve(原始三元组) + build + infer + viz + wiki 全跑。
+        else:
+            # —— Option A：复用既有 resolved_triples.json 本地重建图谱（0 LLM，安全默认）——
+            print("\n>>> 检测到产物过期（图谱/Wiki 早于三元组），但无文档变更：")
+            print("    默认采用安全续建：复用既有 resolved_triples.json 本地重建图谱（0 次 LLM 调用）。")
+            print("    如需从原始三元组忠实重建（含 Wiki 重生成），请加 --rebuild。")
+            with open(resolved_json, "r", encoding="utf-8") as f:
+                resolved_triples = json.load(f)
+            builder = GraphBuilder()
+            builder.build_from_triples(resolved_triples)
+            stats = builder.get_stats()
+            print(f"  Nodes: {stats['nodes']}, Edges: {stats['edges']}, Density: {stats['density']}")
+            graphml_path, gexf_path, json_path = save_graph(builder.graph, graphs_dir)
+
+            inferencer = GraphInferencer(builder.graph)
+            insights = inferencer.get_key_insights()
+            inferred_triples = inferencer.find_transitive_relations()
+            inferred_output = os.path.join(triples_dir, "inferred_triples.json")
+            with open(inferred_output, "w", encoding="utf-8") as f:
+                json.dump(inferred_triples, f, indent=2, ensure_ascii=False)
+            insights_path = os.path.join(graphs_dir, "insights.json")
+            with open(insights_path, "w", encoding="utf-8") as f:
+                json.dump(insights, f, indent=2, ensure_ascii=False, default=str)
+
+            visualizer = GraphVisualizer(builder.graph)
+            visualizer.export_graphml(graphml_path)
+            visualizer.export_gexf(gexf_path)
+            visualizer.export_json(json_path)
+
+            print(f"  ✓ 图谱已从既有 resolved_triples.json 本地重建（0 次 LLM）。")
+            print(f"    Wiki 维持既有版本（如需重生成请加 --rebuild）。")
+            if tracker.get_config_fingerprint() != current_fp:
+                tracker.set_config_fingerprint(current_fp)
+            tracker.save()
+            print(f"{'=' * 60}")
+            return
+
 
     # ---- Schema 分析（可选）----
     should_analyze = args.schema_update or (not incremental_mode and not args.wiki_only) or (incremental_mode and files_to_process)
@@ -218,8 +417,9 @@ def main():
     chunker = DocumentChunker()
     new_chunks = []
 
-    for filepath in files_to_process:
-        print(f"  Chunking: {os.path.basename(filepath)}")
+    total_files = len(files_to_process)
+    for fi, filepath in enumerate(files_to_process, 1):
+        print(f"  Chunking file {fi}/{total_files}: {os.path.basename(filepath)}")
         chunks = chunker.chunk_file(filepath)
         new_chunks.extend(chunks)
 
@@ -227,15 +427,13 @@ def main():
         with open(chunk_path, "w", encoding="utf-8") as f:
             json.dump(chunks, f, indent=2, ensure_ascii=False)
 
-    if incremental_mode and unchanged_files:
-        for filepath in unchanged_files:
-            chunk_path = os.path.join(chunks_dir, _chunk_suffix(filepath))
-            if os.path.exists(chunk_path):
-                with open(chunk_path, "r", encoding="utf-8") as f:
-                    old_chunks = json.load(f)
-                    new_chunks.extend(old_chunks)
-
-    print(f"  Total chunks (active): {len(new_chunks)}")
+    # 增量模式核心原则：new_chunks 只装“新增/修改”文件的 chunk，
+    # 即真正需要 LLM 抽取的部分。
+    # 不再把未变更文件的旧 chunk 重新塞回 new_chunks——
+    # 旧逻辑会重新加载全部旧 chunk 并再次走 LLM 抽取，
+    # 导致无谓重抽与重复三元组，违背“增量只跑变化”的设计原则。
+    # 未变更文件的三元组已存在于 all_triples.json，直接复用即可。
+    print(f"  Total chunks (to extract): {len(new_chunks)}")
 
     # ---- RAG: 构建向量索引（可选）----
     vector_store = None
@@ -259,6 +457,9 @@ def main():
     print("\n[2/9] Extracting entity-relation triples...")
 
     all_triples = []
+    low_conf = []  # 低置信三元组：不再静默丢弃，单独导出供人工复核
+    checkpoint = None          # 断点管理器（跨运行续跑；只有整轮成功才清空）
+    failed_chunk_ids = set()   # 本次抽取报错的 chunk，注册增量状态时要跳过
 
     if incremental_mode and not args.full and not tracker.is_first_run():
         existing_path = os.path.join(triples_dir, "all_triples.json")
@@ -288,7 +489,7 @@ def main():
                 print(f"  Removed {len(indices)} old triples from modified file")
             tracker.unregister_file(abs_fp)
 
-        # 仅对新 chunks 做 LLM 抽取
+        # 仅对新 chunks 做 LLM 抽取（断点续跑）
         if new_chunks:
             checkpoint_path = os.path.join(triples_dir, "extraction_checkpoint.json")
             checkpoint = CheckpointManager(checkpoint_path)
@@ -298,9 +499,6 @@ def main():
             checkpoint.init_run(len(new_chunks))
 
             extractor = EntityExtractor()
-            base_idx = len(all_triples)
-            new_triples = []
-
             for i, chunk in enumerate(new_chunks):
                 if checkpoint.is_done(chunk["id"]):
                     print(f"  Skipping chunk {i+1}/{len(new_chunks)}: {chunk['id']} (already done)")
@@ -314,17 +512,17 @@ def main():
                         print(f"    → RAG: {len(related_contexts)} similar chunk(s)")
                 try:
                     triples = extractor.extract(chunk["text"], chunk["id"], related_contexts,
-                                               image_path=chunk.get("image_path"))
-                    new_triples.extend(triples)
+                                               image_path=chunk.get("image_path"),
+                                               low_conf_out=low_conf)
+                    all_triples.extend(triples)
                     checkpoint.add_result(chunk["id"], triples)
                 except Exception as e:
                     print(f"  ERROR on chunk {chunk['id']}: {e}")
-
-            all_triples.extend(checkpoint.get_all_triples())
-            print(f"  New triples extracted: {len(new_triples)}")
-            checkpoint.clear()
+                    failed_chunk_ids.add(chunk["id"])
+            print(f"  Incremental extraction finished (see checkpoint for done count)")
         else:
             print("  No new chunks to extract")
+            print(f"  ✓ 无新增/修改文件，直接复用 {len(all_triples)} 条已有三元组，跳过抽取（本次 0 次 LLM 调用）")
     else:
         checkpoint_path = os.path.join(triples_dir, "extraction_checkpoint.json")
         checkpoint = CheckpointManager(checkpoint_path)
@@ -347,14 +545,16 @@ def main():
                     print(f"    → RAG: {len(related_contexts)} similar chunk(s)")
             try:
                 triples = extractor.extract(chunk["text"], chunk["id"], related_contexts,
-                                           image_path=chunk.get("image_path"))
+                                           image_path=chunk.get("image_path"),
+                                           low_conf_out=low_conf)
                 all_triples.extend(triples)
                 checkpoint.add_result(chunk["id"], triples)
             except Exception as e:
                 print(f"  ERROR on chunk {chunk['id']}: {e}")
-
-        all_triples = checkpoint.get_all_triples()
-        checkpoint.clear()
+                failed_chunk_ids.add(chunk["id"])
+        # 注意：此处【不】调用 checkpoint.clear()，
+        # 以便 LLM 连接中断后，断点文件保留、下次运行可从中断处续跑。
+        # 仅当整轮管线成功完成后，才在文末统一清空。
 
     # 保存全量三元组
     triples_output = os.path.join(triples_dir, "all_triples.json")
@@ -367,19 +567,29 @@ def main():
 
     print(f"  Total triples: {len(all_triples)}")
 
+    # 低置信三元组单独导出（供人工复核，不再静默丢弃）
+    if low_conf:
+        low_conf_path = os.path.join(triples_dir, "low_confidence.json")
+        with open(low_conf_path, "w", encoding="utf-8") as f:
+            clean_low = [{k: v for k, v in t.items() if k != "_idx"} for t in low_conf]
+            json.dump(clean_low, f, indent=2, ensure_ascii=False)
+        print(f"  Low-confidence triples (review): {len(low_conf)} → {low_conf_path}")
+
     if not all_triples:
-        print("  No triples extracted. Check LLM connectivity and try again.")
+        print("  ⚠️ 未抽取到任何三元组（很可能 LLM 连接失败）。")
+        print("     断点文件 extraction_checkpoint.json 已保留，修复连接后重跑")
+        print("     将自动从已完成的 chunk 之后继续，无需从头开始。")
         return
 
     # ---- Step 3: Entity resolution ----
     print("\n[3/9] Resolving entities...")
     resolver = EntityResolver()
-    resolved_triples = resolver.resolve(all_triples)
+    resolved_triples = resolver.resolve(all_triples, progress=True)
 
     resolved_output = os.path.join(triples_dir, "resolved_triples.json")
     with open(resolved_output, "w", encoding="utf-8") as f:
         json.dump(resolved_triples, f, indent=2, ensure_ascii=False)
-    print(f"  Resolved triples saved")
+    print(f"  Resolved {len(all_triples)} triples → {len(resolved_triples)} resolved")
 
     # ---- Step 4: Build graph ----
     print("\n[4/9] Building knowledge graph...")
@@ -427,7 +637,9 @@ def main():
     # ---- Step 7: Wiki ----
     print("\n[7/9] Compiling Markdown Knowledge Base...")
     wiki_builder = WikiBuilder(builder.graph, wiki_dir)
-    wiki_builder.compile()
+    # --rebuild：Wiki 断点续跑（已生成页面跳过，崩溃/断连后重跑可继续）；
+    # 其它模式（全量/增量）：全量重生成（force 清掉旧 checkpoint）。
+    wiki_builder.compile(resume=args.rebuild, force=not args.rebuild)
 
     # ---- Step 8: Wiki Lint ----
     print("\n[8/9] Running wiki lint checks...")
@@ -458,14 +670,30 @@ def main():
         if src_file:
             file_triple_indices.setdefault(src_file, []).append(idx)
 
+    # 本次抽取报错的 chunk 所属文件，不要标记为“已完成”，
+    # 下次运行会因哈希未变而进入 unchanged / 因无记录而重新抽取，从而重试。
+    failed_files = {
+        c.get("source", "")
+        for c in new_chunks
+        if c["id"] in failed_chunk_ids
+    }
+
     target_files = all_files if not incremental_mode else files_to_process
     for filepath in target_files:
+        if os.path.basename(filepath) in failed_files:
+            print(f"  [跳过注册] {os.path.basename(filepath)} — 本次抽取失败，保留待重试")
+            continue
         file_chunks = [c for c in new_chunks if c.get("source") == os.path.basename(filepath)]
         chunk_ids = [c["id"] for c in file_chunks]
         triple_indices = file_triple_indices.get(os.path.basename(filepath), [])
         tracker.register_file(filepath, chunk_ids, triple_indices)
 
+    tracker.set_config_fingerprint(current_fp)
     tracker.save()
+
+    # 整轮管线成功完成，清空断点（失败时不会走到这里，断点保留供续跑）
+    if checkpoint is not None:
+        checkpoint.clear()
     mode_label = "增量" if incremental_mode else "全量"
     print(f"\n  [{mode_label}模式] 增量状态已保存")
 
@@ -484,4 +712,13 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        import traceback
+        print("\n[!] 已被用户中断 (KeyboardInterrupt)。日志已落盘，可据此定位中断点。")
+        traceback.print_exc(file=sys.stdout)
+    except Exception:
+        import traceback
+        print("\n[!] 运行异常终止。日志已落盘，可据此回溯问题。")
+        traceback.print_exc(file=sys.stdout)

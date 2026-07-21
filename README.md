@@ -1,6 +1,6 @@
 # LLM Knowledge Graph Builder
 
-> 项目版本: v1.10.0 | 最后更新: 2026-07-10
+> 项目版本: v1.11.0 | 最后更新: 2026-07-21
 
 基于大语言模型的知识图谱构建工具。从文档中自动抽取实体和关系，构建结构化知识图谱，并自动编译为可读的 Markdown Wiki。支持**增量更新**和**双向同步**（Obsidian ↔ Graph）。
 
@@ -74,8 +74,12 @@ knowledge-graph-builder/
 │   ├── raw/                     # 放入原始文档 (.md / .txt / .csv / .docx / .xlsx / .pptx / .pdf)
 │   ├── chunks/                  # 分块输出
 │   ├── triples/                 # 抽取的三元组
+│   │   ├── all_triples.json        # 通过置信度阈值的三元组（进入图谱）
+│   │   ├── low_confidence.json     # 低于置信度阈值的三元组（不再静默丢弃，供人工复核）
+│   │   ├── resolved_triples.json   # 实体消歧后三元组
 │   │   ├── incremental_state.json  # 增量状态快照
-│   │   └── extraction_checkpoint.json  # 抽取断点续跑中间状态
+│   │   ├── extraction_checkpoint.json  # 抽取断点续跑中间状态
+│   │   └── _disambig_cache.json      # [NEW] 实体消歧可续跑缓存（按模型隔离）
 │   ├── graphs/                  # 最终图谱文件
 │   └── wiki/                    # 人类可读知识库 (Markdown)
 ├── scripts/
@@ -96,12 +100,18 @@ knowledge-graph-builder/
 
 ## 支持的 LLM
 
-| Provider | 配置示例 |
-|----------|---------|
-| LMStudio (本地) | `base_url: http://192.168.3.70:1234/v1` |
-| Ollama (本地) | `base_url: http://localhost:11434` |
-| OpenAI 兼容 API | `base_url: https://api.openai.com` |
-| 任意 OpenAI 兼容端点 | 修改 base_url 和 model 即可 |
+`provider` 字段决定调用方式，规则如下：
+
+- **`ollama`** → 走 Ollama 原生 `/api/generate` 端点（本地 Ollama）。
+- **其余任意值**（`lmstudio` / `openai` / `dashscope` / 自定义名称）→ 一律当作 **OpenAI 兼容** 端点，走 `/chat/completions`。所以 LMStudio、vLLM、DashScope 兼容模式、OpenAI 官方 API 等都可直接填，只需改 `base_url` 和 `model`。
+
+| Provider | `provider` 值 | `base_url` 示例 |
+|----------|--------------|----------------|
+| Ollama (本地) | `ollama` | `http://localhost:11434` |
+| LMStudio (本地) | `lmstudio` | `http://192.168.3.70:1234/v1` |
+| OpenAI 官方 | `openai` | `https://api.openai.com` |
+| 阿里云百炼 / DashScope 兼容 | `dashscope` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| 任意 OpenAI 兼容端点 | 任意非 `ollama` 值 | 修改 `base_url` 和 `model` 即可 |
 
 ## Markdown Wiki (Karpathy 风格)
 
@@ -176,6 +186,39 @@ python scripts/run_extraction.py --full
   Extracting chunk 151/500: chunk_xyz
 ```
 
+## 实体消歧可续跑 (Disambiguation Cache)
+
+实体消歧（Step 3）最贵的 LLM 调用现在支持**分片 + 可续跑缓存**，避免一次性把数千个待裁决实体塞进单个请求导致超时，且崩溃/重跑不重复消耗算力。
+
+**工作原理：**
+1. 待消歧实体按 `llm.disambig_chunk_size`（默认 60）切片，每片一次小 LLM 请求
+2. 每片处理完即原子写入 `data/triples/_disambig_cache.json`（结构 `{"model": ..., "decisions": {name: canonical}}`）
+3. 中断后再次运行，已裁决实体直接复用，仅对未完成的分片发 LLM 请求
+4. 缓存按 `llm.model` 隔离；更换模型自动失效，同模型 + 同三元组可安全复用
+
+**配置项（`config/llm_config.yaml`）：**
+```yaml
+llm:
+  timeout: 600            # 现在会被真正读取（之前硬编码 30s 导致超时）
+  disambig_chunk_size: 60  # 每片实体数，按需调小（如 30）以进一步缩短单请求耗时
+```
+
+**示例输出：**
+```
+[3/9] Resolving entities...
+    Resolving entities: DONE 12361/12361  unique_entities=12361  ambiguous=6901  merged_aliases=1898
+    Batch disambiguating 6901 ambiguous entities via LLM...
+    Disambiguation cache: 6800/6901 reused, 101 need LLM
+    Disambiguating: 6901/6901 (100%)
+```
+
+**续跑语义说明：**
+- **LLM 消歧（最贵）**：真·续跑，粒度每 60 实体一片，已完成的片全部保留在磁盘缓存。
+- **本地实体解析（免费）**：每次重跑会重新计算 12361 个名字的本地映射，但这是纯本地 Levenshtein 相似度、不调 API、不产生费用。
+- **输出文件**：`resolved_triples.json` 只在整步成功时才一次性写出，中断不会产生半截脏文件。
+
+**强制重新消歧**：删除 `data/triples/_disambig_cache.json` 即可（例如想忽略缓存用新模型重算）。
+
 ## Web UI 浏览与编辑
 
 启动轻量级 Web 界面浏览和编辑知识图谱：
@@ -184,8 +227,9 @@ python scripts/run_extraction.py --full
 # 启动 Web UI (默认 http://127.0.0.1:5050)
 python scripts/serve_webui.py
 
-# 允许局域网访问
-python scripts/serve_webui.py --host 0.0.0.0 --port 5050
+# 允许局域网访问（务必设置 --token，否则同网段可任意修改图谱）
+python scripts/serve_webui.py --host 0.0.0.0 --port 5050 --token 你的强令牌
+# 局域网浏览器访问时带上令牌：http://<ip>:5050/?token=你的强令牌
 ```
 
 ### 功能
@@ -200,6 +244,11 @@ python scripts/serve_webui.py --host 0.0.0.0 --port 5050
 - **🔗 图谱**: 基于 D3.js 的力导向图可视化，支持拖拽和缩放
 - **🔎 混合搜索**: 向量搜索文档分块 + 图谱实体匹配
 - **🔍 搜索**: 按名称搜索实体，按类型过滤
+
+### 安全与性能提示
+
+- **写接口鉴权**：编辑/删除/同步等写操作受 `--token` 保护。仅本地（`127.0.0.1`）未设 token 时放行；一旦设置 token，所有写请求必须带正确令牌（URL `?token=` 或请求头 `X-Access-Token`），否则返回 `403`。**将 UI 暴露到局域网（`--host 0.0.0.0`）时强烈建议设置 `--token`**，未设置会在启动时打印醒目警告。
+- **大图谱抽样**：`/api/graph-data` 默认只返回度数最高的 500 个节点及其边（避免一次性向浏览器灌入超大图谱导致卡死），前端会提示并可一键「加载全部」。可用 `?limit=N&sample=0` 调整。
 
 ## WWiki 双向同步 (Wiki ↔ Graph)
 

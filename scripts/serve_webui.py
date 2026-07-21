@@ -101,7 +101,7 @@ def save_graph(G):
         json.dump(data, f, indent=2, ensure_ascii=False)
 
 
-def create_app():
+def create_app(write_token=None):
     from src.wiki_sync import WikiSync
     from src.vector_store import VectorStore
 
@@ -114,6 +114,30 @@ def create_app():
     ws = WikiSync(G, WIKI_DIR)
 
     app = Flask(__name__)
+    app.config["WRITE_TOKEN"] = write_token
+
+    def _check_write():
+        """写接口（编辑/删除/同步）的鉴权检查。
+
+        未配置 token（本地 127.0.0.1 模式）时放行；配置后必须带正确 token。
+        token 来源：URL 参数 ?token=... 或请求头 X-Access-Token。
+        """
+        tok = app.config.get("WRITE_TOKEN")
+        if not tok:
+            return None
+        provided = request.args.get("token") or request.headers.get("X-Access-Token")
+        if provided != tok:
+            return jsonify({"error": "缺少或错误的访问令牌 (token)"}), 403
+        return None
+
+    def _node_obj(n, attrs):
+        t = attrs.get("types", set())
+        if isinstance(t, set):
+            t = ", ".join(sorted(t)) if t else "ENTITY"
+        else:
+            t = str(t) or "ENTITY"
+        sz = 5 + G.degree(n) * 2
+        return {"id": n, "type": t, "size": min(sz, 40)}
 
     # ---- Routes ----
 
@@ -208,6 +232,9 @@ def create_app():
 
     @app.route("/api/entity/<path:name>/update", methods=["POST"])
     def api_update_entity(name):
+        err = _check_write()
+        if err:
+            return err
         data = request.get_json(force=True)
         if name not in G:
             G.add_node(name, types=set())
@@ -236,6 +263,9 @@ def create_app():
 
     @app.route("/api/entity/<path:name>/delete", methods=["POST"])
     def api_delete_entity(name):
+        err = _check_write()
+        if err:
+            return err
         if name in G:
             G.remove_node(name)
             save_graph(G)
@@ -248,25 +278,36 @@ def create_app():
 
     @app.route("/api/graph-data")
     def api_graph_data():
-        nodes_data = []
-        for n, attrs in G.nodes(data=True):
-            t = attrs.get("types", set())
-            if isinstance(t, set):
-                t = ", ".join(sorted(t)) if t else "ENTITY"
-            else:
-                t = str(t) or "ENTITY"
-            sz = 5 + G.degree(n) * 2
-            nodes_data.append({"id": n, "type": t, "size": min(sz, 40)})
+        limit = request.args.get("limit", default=500, type=int)
+        sample = request.args.get("sample", default="1") != "0"
 
-        edges_data = []
-        for u, v, attrs in G.edges(data=True):
-            edges_data.append({
-                "source": u,
-                "target": v,
-                "relation": attrs.get("relation", "RELATED_TO"),
-            })
+        nodes_list = list(G.nodes(data=True))
+        if sample and limit and len(nodes_list) > limit:
+            # 取度数最高的 limit 个节点，连同它们之间的边，避免一次性灌入超大图谱
+            top = sorted(nodes_list, key=lambda x: -G.degree(x[0]))[:limit]
+            top_ids = {n for n, _ in top}
+            nodes_data = [_node_obj(n, attrs) for n, attrs in top]
+            edges_data = [
+                {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO")}
+                for u, v, a in G.edges(data=True)
+                if u in top_ids and v in top_ids
+            ]
+            sampled = True
+        else:
+            nodes_data = [_node_obj(n, attrs) for n, attrs in nodes_list]
+            edges_data = [
+                {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO")}
+                for u, v, a in G.edges(data=True)
+            ]
+            sampled = False
 
-        return jsonify({"nodes": nodes_data, "edges": edges_data})
+        return jsonify({
+            "nodes": nodes_data,
+            "edges": edges_data,
+            "sampled": sampled,
+            "total_nodes": G.number_of_nodes(),
+            "total_edges": G.number_of_edges(),
+        })
 
     # ---- RAG Search ----
     @app.route("/api/rag-search")
@@ -312,6 +353,9 @@ def create_app():
 
     @app.route("/api/entity/<path:name>/sync-wiki", methods=["POST"])
     def api_sync_wiki(name):
+        err = _check_write()
+        if err:
+            return err
         if name not in G:
             return jsonify({"error": "not found"}), 404
 
@@ -663,7 +707,7 @@ function saveEntity() {
     if (source) payload.incoming.push({relation: rel, source, confidence: conf});
   });
 
-  fetch(`/api/entity/${encodeURIComponent(name)}/update`, {
+  fetch(`/api/entity/${encodeURIComponent(name)}/update${authParam()}`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(payload),
@@ -676,7 +720,7 @@ function saveEntity() {
 
 function deleteEntity(name) {
   if (!confirm(`确定删除实体 "${name}" 及其所有关系？`)) return;
-  fetch(`/api/entity/${encodeURIComponent(name)}/delete`, {method:'POST'})
+  fetch(`/api/entity/${encodeURIComponent(name)}/delete${authParam()}`, {method:'POST'})
     .then(r=>r.json()).then(() => {
       state.entity = null;
       document.getElementById('detail').innerHTML = '<div class="loading">实体已删除</div>';
@@ -685,7 +729,7 @@ function deleteEntity(name) {
 }
 
 function syncWiki(name) {
-  fetch(`/api/entity/${encodeURIComponent(name)}/sync-wiki`, {method:'POST'})
+  fetch(`/api/entity/${encodeURIComponent(name)}/sync-wiki${authParam()}`, {method:'POST'})
     .then(r=>r.json()).then(d => {
       if (d.ok) {
         alert(`同步完成: ${d.actions.join('\\n') || '无变更'}`);
@@ -696,12 +740,22 @@ function syncWiki(name) {
 }
 
 // ---- Graph Viz ----
-function drawGraph() {
+function drawGraph(full) {
   const el = document.getElementById('graph-canvas');
+  el.style.position = 'relative';
   el.innerHTML = '';
 
-  fetch('/api/graph-data').then(r=>r.json()).then(data => {
+  const params = full ? '?sample=0' : '?sample=1&limit=500';
+  fetch('/api/graph-data' + params).then(r=>r.json()).then(data => {
     if (!data.nodes.length) { el.innerHTML = '<div class="loading">图谱为空</div>'; return; }
+
+    if (data.sampled) {
+      const banner = document.createElement('div');
+      banner.style.cssText = 'position:absolute;top:8px;left:8px;z-index:10;background:#fffbe6;border:1px solid #ffe58f;padding:6px 10px;border-radius:6px;font-size:12px;max-width:60%';
+      banner.innerHTML = `仅显示度数最高的 ${data.nodes.length} / ${data.total_nodes} 个节点（避免一次性加载超大图谱）。`
+        + ` <a href="#" onclick="drawGraph(true);return false" style="color:#4a90d9">加载全部 ${data.total_nodes} 个</a>`;
+      el.appendChild(banner);
+    }
 
     const w = el.clientWidth || 900;
     const h = el.clientHeight || 600;
@@ -817,6 +871,10 @@ window.switchTab = function(name, el) {
 };
 
 // ---- Utilities ----
+function authParam() {
+  const t = new URLSearchParams(location.search).get('token');
+  return t ? `?token=${encodeURIComponent(t)}` : '';
+}
 function escapeHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function escapeStr(s) { return String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
 
@@ -833,13 +891,26 @@ def main():
     parser = argparse.ArgumentParser(description="知识图谱 Web UI")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5050)
+    parser.add_argument("--token", default=None,
+                        help="写接口（编辑/删除/同步）访问令牌；局域网(LAN)暴露时强烈建议设置")
     parser.add_argument("--debug", action="store_true")
     args = parser.parse_args()
 
-    app = create_app()
+    is_lan = args.host in ("0.0.0.0", "::") or args.host.startswith("0.0.0.0")
+    if is_lan and not args.token:
+        print("\n" + "!" * 60)
+        print("  ⚠️  警告：正在将 Web UI 暴露到局域网 (--host 0.0.0.0)，")
+        print("      但写接口（编辑/删除/同步）未设置 --token，任何人可修改图谱！")
+        print("      建议加 --token <你的令牌> 后再暴露，或用 --host 127.0.0.1 仅本地访问。")
+        print("!" * 60 + "\n")
+
+    app = create_app(write_token=args.token)
 
     print(f"\n  Knowledge Graph Web UI")
-    print(f"  Open http://{args.host}:{args.port} in your browser\n")
+    print(f"  Open http://{args.host}:{args.port} in your browser")
+    if args.token:
+        print(f"  局域网访问请带令牌: http://{args.host}:{args.port}/?token={args.token}")
+    print()
 
     app.run(host=args.host, port=args.port, debug=args.debug)
 
