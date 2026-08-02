@@ -30,6 +30,39 @@ from src.vector_store import VectorStore
 from src.schema_analyzer import SchemaAnalyzer
 
 
+def _atomic_write_json(path, obj, retries=8, backoff=1.5, indent=2):
+    """原子写 JSON：先写临时文件再 os.replace 落盘；对瞬时锁
+    (PermissionError / OSError，如 Windows Defender 实时扫描短暂锁定大文件)
+    做指数退避重试，避免整轮运行在最后一步功亏一篑。
+
+    返回前保证 path 已是新内容；任何失败都会清理临时文件并向上抛出。
+    """
+    import tempfile as _tf
+    d = os.path.dirname(path) or "."
+    last_err = None
+    for attempt in range(retries):
+        fd, tmp = _tf.mkstemp(dir=d, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=indent)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+            return
+        except (PermissionError, OSError) as e:
+            last_err = e
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            if attempt < retries - 1:
+                print(f"  [write-retry] {os.path.basename(path)} 被锁({type(e).__name__})，"
+                      f"{backoff * (2 ** attempt):.1f}s 后重试 ({attempt + 1}/{retries})", flush=True)
+                time.sleep(backoff * (2 ** attempt))
+                continue
+    raise last_err
+
+
 class _Tee:
     """同时将输出写到多个流的 tee，用于把命令行输出同时落盘到日志文件。
 
@@ -95,32 +128,23 @@ EXTRACTION_PROMPT_VERSION = "1"
 
 
 def compute_config_fingerprint():
-    """基于 模型名 + vision 模型 + provider + prompt 版本 计算指纹。
+    """配置指纹：仅基于【抽取 prompt 版本号】(EXTRACTION_PROMPT_VERSION)。
 
-    用于增量模式：当 *抽取行为本身* 发生变化（换模型 / 换后端 /
-    prompt 版本号递增）时，指纹改变，下次运行强制全量重建，
-    避免新旧三元组是用不同模型抽出的、不可比。
+    用于诊断日志与状态记录。是否强制全量重建的实际判定已改为基于
+    IncrementalTracker 单独保存的 prompt_version 字段（见下方主流程），
+    以便：
+      - 模型/provider 切换（如 DashScope/qwen ↔ DeepSeek）【不再】触发全量
+        （它只改变“用哪个 LLM 抽”，不改变抽取口径，旧三元组可复用，应走增量）；
+      - 旧 incremental_state.json 无 prompt_version 字段时视为 None → 不触发全量，
+        本次按增量跑并落盘当前版本号（平滑迁移）；
+      - 今后仅当 prompt 版本号递增时才强制全量。
+    模型差异由解析层消歧缓存自行隔离（_disambig_cache.json 按 model 分桶）。
 
-    注意：刻意 **不** 把 schema.json 内容纳入指纹。原因——SchemaAnalyzer
-    会在运行途中按需改写 schema.json，若纳入指纹则每次运行后指纹都会变，
-    下次永远判定为“配置已变更”而强制全量，增量模式形同虚设。
-    schema 的演进通过“文件哈希 + 新/修改文件重新抽取”自然覆盖，
-    无需靠指纹触发全量。
+    刻意不纳入：模型名 / provider / vision 模型；也不纳入 schema.json 内容
+    （SchemaAnalyzer 运行途中会改写它，纳入会导致每次运行后指纹必变、增量形同虚设；
+    schema 演进由“改文件重新抽取”自然覆盖）。
     """
     h = hashlib.sha256()
-
-    llm_path = os.path.join(BASE_DIR, "config", "llm_config.yaml")
-    try:
-        with open(llm_path, "r", encoding="utf-8") as f:
-            llm_cfg = yaml.safe_load(f) or {}
-        llm = llm_cfg.get("llm", {})
-        h.update(f"model={llm.get('model', '')};".encode("utf-8"))
-        h.update(f"vision={llm.get('vision_model', llm.get('model', ''))};".encode("utf-8"))
-        h.update(f"provider={llm.get('provider', '')};".encode("utf-8"))
-    except Exception:
-        # 读取失败时纳入不稳定指纹，宁可多抽一次
-        h.update(b"llm_config_unreadable")
-
     h.update(f"prompt={EXTRACTION_PROMPT_VERSION}".encode("utf-8"))
     return h.hexdigest()
 
@@ -192,6 +216,7 @@ def main():
     parser.add_argument("--wiki-only", action="store_true", help="仅同步 Wiki，跳过文档抽取管线")
     parser.add_argument("--rag", action="store_true", help="启用向量检索增强抽取（RAG上下文补充）")
     parser.add_argument("--schema-update", action="store_true", help="根据文档内容分析并更新 schema.json")
+    parser.add_argument("--no-schema", action="store_true", help="跳过 schema 分析（非交互模式，不修改 schema.json）")
     parser.add_argument("--yes", action="store_true", help="自动确认所有交互提示（非交互模式）")
     parser.add_argument("--rebuild", action="store_true",
                        help="从原始三元组完整重建图谱与 Wiki（含 LLM 消歧与 Wiki 生成，覆盖 No-op 续建）")
@@ -267,17 +292,24 @@ def main():
     # ---- 增量判断 ----
     new_files, modified_files, deleted_files, unchanged_files = tracker.scan(all_files)
 
-    # 配置指纹（模型/prompt 版本）变化则放弃增量，强制全量重建。
-    # 注意：遗留状态里的指纹为 None（升级前无指纹机制）时，视为“未知/未记录”，
-    # 【不】强制全量，避免一次毁灭性重抽；仅当已有真实指纹且与当前不一致时才触发全量。
+    # 配置变更判定（v1.11.x 修订）：
+    # 仅当【抽取 prompt 版本号】变化时才强制全量重建——prompt 版本递增意味着
+    # 抽取逻辑/输出结构变化，新旧三元组不可比，需全量重抽。
+    # 模型/provider 切换（如 DashScope/qwen ↔ DeepSeek）【不再】触发全量：
+    # 它只改变“用哪个 LLM 抽”，不改变抽取口径，旧三元组可复用，应走增量；
+    # 模型差异由解析层消歧缓存自行隔离（_disambig_cache.json 按 model 分桶）。
+    # 迁移兼容：旧 incremental_state.json 无 prompt_version 字段 → stored_pv 为 None
+    # → 不触发全量，本次按增量跑（复用既有三元组），随后落盘当前版本号。
     current_fp = compute_config_fingerprint()
     stored_fp = tracker.get_config_fingerprint()
-    config_changed = (stored_fp is not None) and (not tracker.is_first_run()) and current_fp != stored_fp
-    print(f"# [config] fingerprint={current_fp[:12]}... stored={str(stored_fp)[:12] if stored_fp else 'None'} config_changed={config_changed}")
+    current_pv = EXTRACTION_PROMPT_VERSION
+    stored_pv = tracker.get_prompt_version()
+    config_changed = (stored_pv is not None) and (not tracker.is_first_run()) and stored_pv != current_pv
+    print(f"# [config] prompt_version={current_pv} stored={stored_pv} config_changed={config_changed}")
 
     if args.full or tracker.is_first_run() or config_changed:
         if config_changed and not args.full and not tracker.is_first_run():
-            print("\n>>> 配置已变更（schema / 模型 / prompt 版本），放弃增量、强制全量重建")
+            print("\n>>> 抽取 prompt 版本已变更，放弃增量、强制全量重建")
         print("\n>>> 全量模式：处理所有文档")
         files_to_process = all_files
         incremental_mode = False
@@ -374,11 +406,9 @@ def main():
             insights = inferencer.get_key_insights()
             inferred_triples = inferencer.find_transitive_relations()
             inferred_output = os.path.join(triples_dir, "inferred_triples.json")
-            with open(inferred_output, "w", encoding="utf-8") as f:
-                json.dump(inferred_triples, f, indent=2, ensure_ascii=False)
+            _atomic_write_json(inferred_output, inferred_triples, retries=8, backoff=1.5)
             insights_path = os.path.join(graphs_dir, "insights.json")
-            with open(insights_path, "w", encoding="utf-8") as f:
-                json.dump(insights, f, indent=2, ensure_ascii=False, default=str)
+            _atomic_write_json(insights_path, insights, retries=8, backoff=1.5, indent=2)
 
             visualizer = GraphVisualizer(builder.graph)
             visualizer.export_graphml(graphml_path)
@@ -389,13 +419,15 @@ def main():
             print(f"    Wiki 维持既有版本（如需重生成请加 --rebuild）。")
             if tracker.get_config_fingerprint() != current_fp:
                 tracker.set_config_fingerprint(current_fp)
+            if tracker.get_prompt_version() != current_pv:
+                tracker.set_prompt_version(current_pv)
             tracker.save()
             print(f"{'=' * 60}")
             return
 
 
     # ---- Schema 分析（可选）----
-    should_analyze = args.schema_update or (not incremental_mode and not args.wiki_only) or (incremental_mode and files_to_process)
+    should_analyze = (args.schema_update or (not incremental_mode and not args.wiki_only) or (incremental_mode and files_to_process)) and not args.no_schema
     if should_analyze and not args.wiki_only:
         if args.yes or input("\n? 是否根据文档内容分析并优化 schema.json? [Y/n] ").strip().lower() in ("", "y", "yes"):
             print("\n[Schema Analysis] Analyzing documents for schema optimization...")
@@ -418,14 +450,26 @@ def main():
     new_chunks = []
 
     total_files = len(files_to_process)
+    skipped_files = 0
     for fi, filepath in enumerate(files_to_process, 1):
-        print(f"  Chunking file {fi}/{total_files}: {os.path.basename(filepath)}")
-        chunks = chunker.chunk_file(filepath)
+        print(f"  Chunking file {fi}/{total_files}: {os.path.basename(filepath)}", flush=True)
+        try:
+            chunks = chunker.chunk_file(filepath)
+        except Exception as e:
+            print(f"  [SKIP] 分块失败，跳过该文件: {os.path.basename(filepath)} ({type(e).__name__}: {e})", flush=True)
+            skipped_files += 1
+            continue
+        if not chunks:
+            # 不支持的格式（chunk_file 已打印 SKIP）或空内容，不写入、不计入
+            skipped_files += 1
+            continue
         new_chunks.extend(chunks)
 
         chunk_path = os.path.join(chunks_dir, _chunk_suffix(filepath))
         with open(chunk_path, "w", encoding="utf-8") as f:
             json.dump(chunks, f, indent=2, ensure_ascii=False)
+    if skipped_files:
+        print(f"  [跳过] {skipped_files} 个文件（不支持的格式或读取失败），已安全跳过", flush=True)
 
     # 增量模式核心原则：new_chunks 只装“新增/修改”文件的 chunk，
     # 即真正需要 LLM 抽取的部分。
@@ -502,6 +546,10 @@ def main():
             for i, chunk in enumerate(new_chunks):
                 if checkpoint.is_done(chunk["id"]):
                     print(f"  Skipping chunk {i+1}/{len(new_chunks)}: {chunk['id']} (already done)")
+                    # 关键修复：增量模式跳过已完成 chunk 时，必须把断点里已存的三元组
+                    # 重新注入 all_triples，否则 resume 会把这批新三元组静默丢失（只保留旧数据）。
+                    stored = checkpoint.data.get("processed", {}).get(chunk["id"], [])
+                    all_triples.extend(stored)
                     continue
                 print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
                 related_contexts = None
@@ -535,6 +583,10 @@ def main():
         for i, chunk in enumerate(new_chunks):
             if checkpoint.is_done(chunk["id"]):
                 print(f"  Skipping chunk {i+1}/{len(new_chunks)}: {chunk['id']} (already done)")
+                # 关键修复：跳过已完成 chunk 时，必须把断点里已存的三元组重新注入
+                # all_triples，否则 resume 会把这批新三元组静默丢失（只保留旧数据）。
+                stored = checkpoint.data.get("processed", {}).get(chunk["id"], [])
+                all_triples.extend(stored)
                 continue
             print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
             related_contexts = None
@@ -556,23 +608,19 @@ def main():
         # 以便 LLM 连接中断后，断点文件保留、下次运行可从中断处续跑。
         # 仅当整轮管线成功完成后，才在文末统一清空。
 
-    # 保存全量三元组
+    # 保存全量三元组（原子写 + 瞬时锁重试，防止 Defender 等短暂锁文件导致崩溃）
     triples_output = os.path.join(triples_dir, "all_triples.json")
-    with open(triples_output, "w", encoding="utf-8") as f:
-        clean_triples = []
-        for t in all_triples:
-            ct = {k: v for k, v in t.items() if k != "_idx"}
-            clean_triples.append(ct)
-        json.dump(clean_triples, f, indent=2, ensure_ascii=False)
+    clean_triples = [{k: v for k, v in t.items() if k != "_idx"} for t in all_triples]
+    _atomic_write_json(triples_output, clean_triples, retries=8, backoff=1.5)
+    print(f"  ✓ 已写入 {triples_output}（{len(clean_triples)} 条三元组）")
 
     print(f"  Total triples: {len(all_triples)}")
 
     # 低置信三元组单独导出（供人工复核，不再静默丢弃）
     if low_conf:
         low_conf_path = os.path.join(triples_dir, "low_confidence.json")
-        with open(low_conf_path, "w", encoding="utf-8") as f:
-            clean_low = [{k: v for k, v in t.items() if k != "_idx"} for t in low_conf]
-            json.dump(clean_low, f, indent=2, ensure_ascii=False)
+        clean_low = [{k: v for k, v in t.items() if k != "_idx"} for t in low_conf]
+        _atomic_write_json(low_conf_path, clean_low, retries=8, backoff=1.5)
         print(f"  Low-confidence triples (review): {len(low_conf)} → {low_conf_path}")
 
     if not all_triples:
@@ -587,8 +635,7 @@ def main():
     resolved_triples = resolver.resolve(all_triples, progress=True)
 
     resolved_output = os.path.join(triples_dir, "resolved_triples.json")
-    with open(resolved_output, "w", encoding="utf-8") as f:
-        json.dump(resolved_triples, f, indent=2, ensure_ascii=False)
+    _atomic_write_json(resolved_output, resolved_triples, retries=8, backoff=1.5)
     print(f"  Resolved {len(all_triples)} triples → {len(resolved_triples)} resolved")
 
     # ---- Step 4: Build graph ----
@@ -612,13 +659,11 @@ def main():
 
     inferred_triples = inferencer.find_transitive_relations()
     inferred_output = os.path.join(triples_dir, "inferred_triples.json")
-    with open(inferred_output, "w", encoding="utf-8") as f:
-        json.dump(inferred_triples, f, indent=2, ensure_ascii=False)
+    _atomic_write_json(inferred_output, inferred_triples, retries=8, backoff=1.5)
     print(f"  Inferred triples: {len(inferred_triples)}")
 
     insights_path = os.path.join(graphs_dir, "insights.json")
-    with open(insights_path, "w", encoding="utf-8") as f:
-        json.dump(insights, f, indent=2, ensure_ascii=False, default=str)
+    _atomic_write_json(insights_path, insights, retries=8, backoff=1.5, indent=2)
 
     # ---- Step 6: Visualization ----
     print("\n[6/9] Exporting visualization files...")
@@ -637,9 +682,10 @@ def main():
     # ---- Step 7: Wiki ----
     print("\n[7/9] Compiling Markdown Knowledge Base...")
     wiki_builder = WikiBuilder(builder.graph, wiki_dir)
-    # --rebuild：Wiki 断点续跑（已生成页面跳过，崩溃/断连后重跑可继续）；
-    # 其它模式（全量/增量）：全量重生成（force 清掉旧 checkpoint）。
-    wiki_builder.compile(resume=args.rebuild, force=not args.rebuild)
+    # 增量/全量模式均基于断点续跑：加载已有 checkpoint、跳过已生成页面，
+    # 仅对新增/变更的实体生成 Wiki——避免每次增量都重算全部 ~12000 页（数千次 LLM 调用）。
+    # 仅 --rebuild 时 force=True 清空 checkpoint 并全量重生成。
+    wiki_builder.compile(resume=True, force=args.rebuild)
 
     # ---- Step 8: Wiki Lint ----
     print("\n[8/9] Running wiki lint checks...")
@@ -689,6 +735,8 @@ def main():
         tracker.register_file(filepath, chunk_ids, triple_indices)
 
     tracker.set_config_fingerprint(current_fp)
+    if tracker.get_prompt_version() != current_pv:
+        tracker.set_prompt_version(current_pv)
     tracker.save()
 
     # 整轮管线成功完成，清空断点（失败时不会走到这里，断点保留供续跑）

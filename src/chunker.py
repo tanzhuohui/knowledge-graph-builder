@@ -6,6 +6,11 @@ import csv
 
 class DocumentChunker:
     IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif'}
+    # 允许分块抽取的扩展名白名单；其余（视频/老版 Office 等二进制）直接跳过，
+    # 避免把二进制当文本读取导致 UnicodeDecodeError 崩溃整个管线。
+    SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | {
+        '.md', '.txt', '.csv', '.docx', '.xlsx', '.pptx', '.pdf',
+    }
     # 匹配代理字符（surrogate characters, U+D800-U+DFFF）
     SURROGATE_PATTERN = re.compile(r'[\ud800-\udfff]')
 
@@ -35,8 +40,14 @@ class DocumentChunker:
             return yaml.safe_load(f)["chunking"]
 
     def chunk_file(self, filepath):
-        """根据文件类型分块，支持 md/txt/csv/docx/xlsx/pptx/pdf/图片"""
+        """根据文件类型分块，支持 md/txt/csv/docx/xlsx/pptx/pdf/图片。
+        不在白名单中的格式（视频、老版 Office 等二进制）直接跳过并返回空列表，
+        避免把二进制当文本读取导致 UnicodeDecodeError 崩溃整个管线。
+        """
         ext = os.path.splitext(filepath)[1].lower()
+        if ext not in self.SUPPORTED_EXTENSIONS:
+            print(f"  [SKIP] 不支持的文件格式，跳过: {os.path.basename(filepath)} ({ext})", flush=True)
+            return []
         if ext == '.csv':
             chunks = self.chunk_csv(filepath)
         elif ext == '.docx':

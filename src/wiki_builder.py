@@ -343,11 +343,26 @@ class WikiBuilder:
                                 sources.add(parts[0])
         return sorted(sources)
 
+    def _prune_stale_pages(self, keep_safe_names):
+        """删除 entities/ 中不属于当前图谱的陈旧页面，避免历史构建残留导致页数膨胀。"""
+        try:
+            for fn in os.listdir(self.entities_dir):
+                if not fn.endswith(".md"):
+                    continue
+                if fn[:-3] not in keep_safe_names:
+                    try:
+                        os.remove(os.path.join(self.entities_dir, fn))
+                    except OSError:
+                        pass
+        except FileNotFoundError:
+            pass
+
     def compile(self, resume=True, force=False):
         os.makedirs(self.entities_dir, exist_ok=True)
         nodes = list(self.graph.nodes())
         valid_nodes = [n for n in nodes if not self._is_junk_entity(n)]
         skipped = len(nodes) - len(valid_nodes)
+        keep_safe = set(self._safe_filename(n) for n in valid_nodes)
         print(f"  Compiling {len(valid_nodes)} valid entities (skipped {skipped} junk)...")
         print(f"  Using {self.max_workers} concurrent workers...")
 
@@ -430,6 +445,9 @@ class WikiBuilder:
         }
         with open(stats_path, "w", encoding="utf-8") as f:
             json.dump(stats, f, indent=2, ensure_ascii=False)
+
+        # 清理历史构建残留的陈旧页面，保持 entities/ 与图谱一致
+        self._prune_stale_pages(keep_safe)
 
         print(f"  Wiki compiled to: {self.output_dir}")
         print(f"  Total pages: {len(entity_pages)}")

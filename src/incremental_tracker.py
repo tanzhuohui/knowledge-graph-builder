@@ -94,3 +94,15 @@ class IncrementalTracker:
 
     def clear_config_fingerprint(self):
         self.state.pop("config_fingerprint", None)
+
+    def get_prompt_version(self):
+        """读取已保存的抽取 prompt 版本号；无则返回 None。
+
+        用于判定是否因【抽取 prompt 版本】变更而强制全量重建。
+        模型/provider 切换不进入此判定（见 run_extraction 主流程）。
+        """
+        return self.state.get("prompt_version")
+
+    def set_prompt_version(self, version):
+        """写入当前抽取 prompt 版本号。"""
+        self.state["prompt_version"] = version

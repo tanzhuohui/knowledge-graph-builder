@@ -1,7 +1,7 @@
 # Knowledge Graph Builder - 开发进度记录
 
-> 最后更新: 2026-07-21
-> 当前版本: v1.11.0
+> 最后更新: 2026-08-02
+> 当前版本: v1.12.0
 
 ---
 
@@ -81,6 +81,21 @@
 - [x] **分片批量失败降级**: 单片批量 LLM 调用失败 → 该片的逐条单点 `_ask_llm`（自带 3 次重试 + 配置超时），不再让单次超时打挂整轮。
 - [x] **回归测试**: 离线 mock LLM 验证分片（14 个 ambiguous → 2 次调用）与缓存复用（重跑 0 次调用）；`pytest` 121 passed, 1 skipped。
 
+### 1.14 RAG 子系统现状说明 (v1.11.0 补录)
+- [x] **RAG 代码位置梳理**: 核心向量检索在 `src/vector_store.py`（`VectorStore` 类，TF-IDF / API Embedding 双后端）；混合搜索 CLI 为 `scripts/run_rag_search.py`（向量 + 图谱实体 + 路径发现，支持 `-i` 交互）；抽取期 RAG 上下文增强在 `src/extractor.py` 的 `extract_batch(rag_k=3)` 与 `scripts/run_extraction.py --rag`；Web UI 「🔎 混合搜索」标签页调用 `/api/rag-search`，复用同一份 `data/chunks/vector_index.json`。
+- [x] **双后端与触发条件确认（已升级）**: 高精度 API Embedding 在 `provider ∈ {lmstudio, openai, deepseek}` 或 `base_url` 含 `openai`/`dashscope`/`deepseek` 时启用。关键约束：**DeepSeek 本账户无 `/embeddings` 端点**（chat 正常但 embedding 路由 404），故 embedding 实际改走 **DashScope 的 `text-embedding-v3`**（复用 `vision_api_key`，1024 维）。未配置 `embedding` 段时降级 TF-IDF。TF-IDF 仅依赖 numpy（无 scipy）。
+- [x] **向量索引状态**: `data/chunks/vector_index.json` 已存在，当前为**高精度 API 版（1024 维、`backend=api`、约 200MB）**，由 `--rebuild` 经 DashScope `text-embedding-v3` 重建生成（替代早期 661MB TF-IDF 版）。
+
+### 1.15 RAG 高精度 API Embedding 启用 + 静默回退修复 (v1.12.0)
+- [x] **embedding 端点分离（绕过 DeepSeek 无 embedding 限制）** (`src/vector_store.py` + `config/llm_config.yaml`): DeepSeek 账户不提供 `/embeddings` 接口，故为 `call_embedding_api()` 增加 embedding 专属端点解析——优先读 `embedding.base_url`/`embedding.api_key`，回退到 `vision_api_key`/`vision_base_url`，再回退 `llm.api_key`/`llm.base_url`；分批（128）调用 `/embeddings`。`config/llm_config.yaml` 新增 `embedding` 段指向 DashScope `text-embedding-v3`（复用 vision 凭证）。
+- [x] **`_has_embedding_support()` 扩展**: 新增 `deepseek` / `dashscope` / `openai` 分支（按 provider 或 base_url 命中），使 DeepSeek 配置也能正确触发 API Embedding 路径。
+- [x] **静默回退 Bug 修复** (`src/vector_store.py`): 原 `build_index()` 在 API 调用抛任何异常时会**静默落到 TF-IDF** 并照常落盘，导致"以为建了 API 索引实则 TF-IDF"。现改为：(1) `call_embedding_api()` 每个批次（128）在瞬时错误时按 2s→4s 指数退避重试（最多 3 次）；(2) `build_index()` 整体重试 3 次，最终仍失败时**打印醒目 `WARNING` 横幅并标记 `backend="tfidf-fallback"`**，再回退 TF-IDF；(3) `save()`/`load()` 持久化 `backend` 字段，索引文件永远可区分"真 API"还是"TF-IDF 回退"。
+- [x] **连通性验证**: 经生产代码路径 `call_embedding_api()` 实测返回 `(2, 1024)` 有效向量（无 NaN/全零）；直连 DashScope `/embeddings` 返回 HTTP 200 + 真实 1024 维向量。文本生成（DeepSeek）与向量 embedding（DashScope）互不干扰。
+- [x] **DashScope 每批条数上限修复** (`src/vector_store.py`, v1.12.0 实测后补): 满量 `--rebuild` 时 DashScope `/embeddings` 对**单次请求条数**有硬上限（实测约 **10 条/请求**，11 条即返回 400），与单条文本长度无关（13381 字符单条可成功）。原分批上限 128 会导致整批 400 → 重试耗尽 → 回退 TF-IDF。已将 `call_embedding_api()` 的分批上限 `EMBED_MAX_ITEMS_PER_REQUEST` 降至 **8** 条/批，并对空/空白文本做占位无害化，避免脏数据触发 400。现 6873 chunks 以 8 条/批共 **966 批**稳定跑通。
+- [x] **查询路径未传 config 导致 0 结果修复** (`scripts/run_rag_search.py`, v1.12.0): 查询/交互模式下 `VectorStore.load()` 未传入 `llm_config`，导致 `use_api=False`、query 向量走 TF-IDF 分支（索引为 API 版时 `_tfidf_vocab` 为 `None` → 全零查询向量 → 被相似度阈值过滤 → `(no results)`）。已让 `build_vector_store()` 与 `do_search()` 在 `load()` 时传入 `load_llm_config()`；并在 `_query_vector()` 增加 `backend=="api"` 优先判定，确保 API 索引的查询也走同一 DashScope 端点。`run_rag_search.py -k 3 "电力市场 现货交易结算机制"` 现返回 0.819/0.815/0.813 高相关结果。
+- [x] **满量 API 索引重建完成**: 运行 `python scripts/run_rag_search.py --rebuild`（建议 `python -u` 无缓冲以便实时看进度），已生成 `data/chunks/vector_index.json`：**6873 chunks、1024 维、`backend=api`**，文件约 200MB（替代旧 661MB TF-IDF 版）。本地零算力，仅消耗约 966 批次 DashScope embedding 调用。
+- [x] **沉淀为可复用 Skill `rag-vector-index-tuning`** (user 级, v1.12.0): 本次 RAG 索引构建与查询调优的完整工作流（DeepSeek 无 `/embeddings` → 改走 DashScope `text-embedding-v3`、`EMBED_MAX_ITEMS_PER_REQUEST=8` 条数上限、静默回退 loud-fix、`VectorStore.load()` 必传 config、前台无实时进度用 `python -u`+后台读日志、泛化查询漂移）已沉淀为用户级 Skill，路径 `C:\Users\Administrator\.workbuddy\skills\rag-vector-index-tuning\`（含 `SKILL.md` + `references/rag_gotchas.md`），开发期经 skill-creator 校验通过（`Skill is valid!`）。同时已生成**项目级副本**于 `H:\Work\knowledge-graph-builder\.workbuddy\skills\rag-vector-index-tuning\`，供仓库内团队共享（两副本内容一致，无硬编码用户路径）。后续遇 RAG 索引重建 / embeddings 400 / 查询 `no results` / 向量检索不准等问题可自动匹配触发。
+
 ### 1.4 插件与扩展
 - [x] **飞书同步**: 自动拉取飞书知识库并转 Markdown (`scripts/sync_feishu.py`)
 - [x] **独立推理**: 支持对已有图谱运行分析脚本 (`scripts/run_inference.py`)
@@ -119,6 +134,9 @@
 | **Extractor JSON 解析贪婪匹配** | v1.9.0 修复 | `re.search(r'\[.*\]', ...)` 贪婪匹配会吞掉多个 `[...]` 块。改为平衡括号扫描。 |
 | **Wiki 同步 Section header 解析脆弱** | v1.9.0 修复 | 精确字符串匹配 `line == "## 出向关系 (Outgoing)"`，改为 `startswith`；source list item 解析改用 `re.split`。 |
 | **Inferencer 传递推理想象语义失真** | v1.9.0 修复 | 一律生成 `INFLUENCES` 关系且 O(N²) 性能。改为 2-hop 扫描 O(E)，生成 `{R1}_VIA_{R2}` 语义关系名。 |
+| **RAG 索引静默回退 TF-IDF** | v1.12.0 修复 | `vector_store.build_index` 在 API embedding 异常时静默落到 TF-IDF 并照常落盘，造成"伪 API 索引"。改为批次/整体重试 + 醒目告警 + `backend` 字段持久化。 |
+| **DashScope embedding 每批上限** | v1.12.0 修复 | DashScope `/embeddings` 单次请求硬限约 10 条，原分批 128 → 整批 400 → 回退 TF-IDF。降为 8 条/批 + 空文本无害化。 |
+| **RAG 查询 0 结果** | v1.12.0 修复 | `run_rag_search.py` 查询路径 `VectorStore.load()` 未传 config → `use_api=False` → 全零查询向量 → `(no results)`。load 时传入 config + `backend=="api"` 优先判定。 |
 
 ---
 
@@ -146,6 +164,11 @@
 - [x] **性能提升**: Wiki 编译阶段使用 `ThreadPoolExecutor` 并发请求 LLM，默认 5 个 worker (`src/wiki_builder.py`, `max_workers` 参数可配置)。
 - [x] **Schema 自动优化**: `run_extraction.py` 检测到新增文件或全量重建时交互式询问是否运行 schema 分析，支持 `--schema-update` 和 `--yes` 参数。支持按 `batch_max_chars` 自动分批、全量文档采样、跨批次去重。
 - [x] **Web UI**: 基于 Flask + D3.js 的轻量级 Web 界面，支持浏览、搜索、编辑图谱和双向同步。详见 `scripts/serve_webui.py`。
+
+### 4.4 RAG 增强（已完成）
+- [x] **高精度 Embedding 支持**: DeepSeek 无 `/embeddings` 端点，故改为走 DashScope `text-embedding-v3`（复用 vision 凭证）。已为 `_has_embedding_support()` 加 `deepseek`/`dashscope`/`openai` 分支，并在 `config/llm_config.yaml` 增加 `embedding` 段。详见 §1.15。
+- [x] **构建并验证向量索引**: 已运行 `--rebuild` 构建 `data/chunks/vector_index.json`，现已是 **1024 维 API 版**（`backend=api`、6873 chunks、约 200MB），混合搜索可用；修复过程中发现并解决了 DashScope 每批条数上限（→8 条/批）与查询路径未传 config（→0 结果）两个连带 Bug。
+- [x] **静默回退 Bug 修复**: 见 §1.15 —— `build_index()` 增加批次/整体重试 + 失败醒目告警 + `backend` 字段持久化，杜绝"伪 API 索引"。
 
 ---
 

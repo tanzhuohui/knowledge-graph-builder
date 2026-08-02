@@ -312,10 +312,13 @@ class EntityExtractor:
 
     def _call_openai_vision(self, prompt, image_path, max_retries=3):
         import base64
-        base_url = self.llm_config["llm"]["base_url"].rstrip("/")
-        api_key = self.llm_config["llm"].get("api_key", "")
-        model = self.llm_config["llm"].get("vision_model", self.llm_config["llm"]["model"])
-        timeout = self.llm_config["llm"].get("timeout", 120)
+        llm_cfg = self.llm_config["llm"]
+        # 视觉模型可走独立的多模态后端（如 qwen-vl-max 走 DashScope），
+        # 与文本模型分离配置；优先使用 vision_* 专属端点，否则回退主端点。
+        base_url = (llm_cfg.get("vision_base_url") or llm_cfg.get("base_url", "")).rstrip("/")
+        api_key = llm_cfg.get("vision_api_key", "") or llm_cfg.get("api_key", "")
+        model = llm_cfg.get("vision_model", llm_cfg["model"])
+        timeout = llm_cfg.get("timeout", 120)
 
         with open(image_path, "rb") as f:
             image_b64 = base64.b64encode(f.read()).decode("utf-8")
@@ -358,9 +361,11 @@ class EntityExtractor:
 
     def _call_ollama_vision(self, prompt, image_path, max_retries=3):
         import base64
-        model = self.llm_config["llm"].get("vision_model", self.llm_config["llm"]["model"])
-        base_url = self.llm_config["llm"]["base_url"]
-        timeout = self.llm_config["llm"].get("timeout", 120)
+        llm_cfg = self.llm_config["llm"]
+        # 同样支持视觉专属端点（参见 _call_openai_vision）。
+        model = llm_cfg.get("vision_model", llm_cfg["model"])
+        base_url = (llm_cfg.get("vision_base_url") or llm_cfg.get("base_url", "")).rstrip("/")
+        timeout = llm_cfg.get("timeout", 120)
 
         with open(image_path, "rb") as f:
             image_b64 = base64.b64encode(f.read()).decode("utf-8")

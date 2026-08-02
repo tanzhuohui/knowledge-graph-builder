@@ -48,10 +48,10 @@ def build_vector_store():
     vs_path = os.path.join(BASE_DIR, "data", "chunks", "vector_index.json")
     chunks = load_all_chunks()
 
-    vs = VectorStore.load(vs_path)
+    vs = VectorStore.load(vs_path, load_llm_config())
     if vs.needs_rebuild(chunks) or len(vs.chunks) == 0:
         print(f"  Building vector index for {len(chunks)} chunks ...")
-        vs = VectorStore()
+        vs = VectorStore(load_llm_config())
         vs.build_index(chunks)
         vs.save(vs_path)
     else:
@@ -78,7 +78,7 @@ def main():
     vs = None
 
     if args.rebuild:
-        vs = VectorStore()
+        vs = VectorStore(load_llm_config())
         chunks = load_all_chunks()
         if chunks:
             vs.build_index(chunks)
@@ -95,7 +95,7 @@ def main():
         # 1. 向量搜索
         if vs is None:
             vs_path = os.path.join(BASE_DIR, "data", "chunks", "vector_index.json")
-            vs = VectorStore.load(vs_path)
+            vs = VectorStore.load(vs_path, load_llm_config())
             if vs.chunks is None or len(vs.chunks) == 0:
                 vs = build_vector_store()
 

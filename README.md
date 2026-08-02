@@ -1,6 +1,6 @@
 # LLM Knowledge Graph Builder
 
-> 项目版本: v1.11.0 | 最后更新: 2026-07-21
+> 项目版本: v1.12.0 | 最后更新: 2026-08-02
 
 基于大语言模型的知识图谱构建工具。从文档中自动抽取实体和关系，构建结构化知识图谱，并自动编译为可读的 Markdown Wiki。支持**增量更新**和**双向同步**（Obsidian ↔ Graph）。
 
@@ -418,8 +418,26 @@ python scripts/run_rag_search.py --rebuild
 
 | 方案 | 依赖 | 精度 |
 |------|------|------|
-| TF-IDF (默认) | numpy, scipy | 中等 |
-| API Embedding | LLM provider embedding API | 高 |
+| TF-IDF (默认 / 降级) | numpy | 中等 |
+| API Embedding | DashScope `text-embedding-v3` / OpenAI 兼容 `/embeddings` | 高（1024 维语义向量） |
+
+### 当前限制与配置
+
+- **向量索引需先构建**：首次使用前需运行 `python scripts/run_rag_search.py --rebuild`（或带 `--rag` 的抽取流程）生成 `data/chunks/vector_index.json` 并缓存。索引文件带 `backend` 字段，可随时确认其为 `api`（DashScope 高精度）还是 `tfidf`（本地降级）。
+- **API Embedding 现已启用（走 DashScope）**：当前 `config/llm_config.yaml` 文本模型用 DeepSeek，但 **DeepSeek 不提供 `/embeddings` 端点**，故向量 embedding 自动改走 **DashScope 的 `text-embedding-v3`**（复用 `vision_api_key`，1024 维）。`_has_embedding_support()` 在 `provider ∈ {lmstudio, openai, deepseek}` 或 `base_url` 含 `openai`/`dashscope`/`deepseek` 时即触发 API Embedding；未配置 `embedding` 段才会降级 TF-IDF（中等精度）。
+- **当前配置示例**（`config/llm_config.yaml` 已含）：
+  ```yaml
+  llm:
+    provider: "deepseek"
+    base_url: "https://api.deepseek.com"
+    vision_api_key: "sk-..."          # 同时用于 embedding 端点
+    embedding:
+      provider: "dashscope"
+      base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      model: "text-embedding-v3"
+  ```
+- **重试与失败可见性**：`--rebuild` 时每个批次（128 chunk）在瞬时错误（限流/5xx）下按 2s→4s 指数退避重试（最多 3 次）；若 API 持续不可用，会**打印醒目 `WARNING`** 并回退 TF-IDF（索引 `backend` 标记为 `tfidf-fallback`），不会再"静默假装成功"。
+- **Web UI 同样支持**：Web 界面「🔎 混合搜索」标签页即调用同一套向量检索（`/api/rag-search`），复用同一份 `vector_index.json`，无需命令行。
 
 ## 独立推理
 

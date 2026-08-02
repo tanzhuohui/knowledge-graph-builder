@@ -309,8 +309,8 @@ knowledge-graph-builder/
 **后端方案：**
 | 方案 | 依赖 | 精度 |
 |------|------|------|
-| TF-IDF (默认) | numpy, scipy | 中等 |
-| API Embedding | LLM provider embedding API | 高 |
+| TF-IDF (默认 / 降级) | numpy | 中等 |
+| API Embedding | DashScope `text-embedding-v3` / OpenAI 兼容 `/embeddings` | 高（1024 维语义向量） |
 
 **使用方式：**
 ```bash
@@ -326,6 +326,11 @@ python scripts/run_rag_search.py "NPU RK3588" -k 5 --graph
 # 重建向量索引
 python scripts/run_rag_search.py --rebuild
 ```
+
+**当前限制：**
+- 向量索引首次需运行 `run_rag_search.py --rebuild`（或带 `--rag` 的抽取）生成 `data/chunks/vector_index.json`。
+- API Embedding 在 `provider ∈ {lmstudio, openai, deepseek}` 或 `base_url` 含 `openai` / `dashscope` / `deepseek` 时启用。注意 **DeepSeek 账户无 `/embeddings` 端点**（chat 正常、embedding 路由 404），故 embedding 实际由 DashScope `text-embedding-v3`（复用 vision 凭证，1024 维）承载；未配置 `embedding` 段时降级为 TF-IDF。`build_index()` 已加批次/整体重试（2s→4s 指数退避，最多 3 次）与失败醒目告警，索引文件持久化 `backend` 字段（见 STATUS §1.15）。
+- Web UI 「🔎 混合搜索」标签页与 `run_rag_search.py` 共用同一向量索引。
 
 ### 2.11 Schema 自动优化 (`schema_analyzer.py`) — [NEW]
 
