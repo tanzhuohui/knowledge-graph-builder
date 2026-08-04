@@ -1,6 +1,6 @@
 # LLM Knowledge Graph Builder
 
-> 项目版本: v1.12.0 | 最后更新: 2026-08-02
+> 项目版本: v1.13.0 | 最后更新: 2026-08-04
 
 基于大语言模型的知识图谱构建工具。从文档中自动抽取实体和关系，构建结构化知识图谱，并自动编译为可读的 Markdown Wiki。支持**增量更新**和**双向同步**（Obsidian ↔ Graph）。
 
@@ -86,10 +86,11 @@ knowledge-graph-builder/
 │   ├── run_extraction.py        # 主流程入口 (支持增量 + 双向同步)
 │   ├── run_inference.py         # 独立推理脚本
 │   ├── sync_wiki_to_graph.py    # [NEW] Wiki 同步脚本
-│   ├── serve_webui.py           # [NEW] Web UI 服务器
+│   ├── serve_webui.py           # Web UI 服务器 (Flask + D3.js 抽样视图 + sigma.js/WebGL 全量视图)
 │   ├── run_rag_search.py        # [NEW] 混合搜索 (向量+图谱)
 │   ├── visualize.sh             # 可视化启动脚本
-│   └── sync_feishu.py           # 飞书知识库同步插件
+│   ├── sync_feishu.py           # 飞书知识库同步插件
+│   └── run_webui.bat            # Windows 一键启动 (默认优先用 .venv 虚拟环境)
 ├── notebooks/
 │   └── explore_graph.ipynb      # Jupyter 探索分析
 ├── tests/
@@ -230,6 +231,8 @@ python scripts/serve_webui.py
 # 允许局域网访问（务必设置 --token，否则同网段可任意修改图谱）
 python scripts/serve_webui.py --host 0.0.0.0 --port 5050 --token 你的强令牌
 # 局域网浏览器访问时带上令牌：http://<ip>:5050/?token=你的强令牌
+# 或用 Windows 一键启动脚本（自动优先使用 .venv 虚拟环境）
+run_webui.bat
 ```
 
 ### 功能
@@ -241,14 +244,21 @@ python scripts/serve_webui.py --host 0.0.0.0 --port 5050 --token 你的强令牌
   - 修改实体类型和置信度
   - 同步 Wiki 编辑（双向同步）
   - 删除实体
-- **🔗 图谱**: 基于 D3.js 的力导向图可视化，支持拖拽和缩放
+- **🔗 图谱（D3 抽样视图）**: 基于 D3.js 的力导向图，支持拖拽、缩放、社区着色与过滤面板（按社区 / 实体类型 / 最小度数过滤），并提供力导向 / 环形 / 网格 / 径向 / 树形多种布局切换。默认抽样度数最高的 500 个节点。
+- **🌐 WebGL 全量图谱（sigma.js）**: 基于 sigma.js v2 + graphology 的 WebGL 渲染，一次性绘制**全部约 11,672 个节点 / 16,265 条边**（无缝抽样），支持：
+  - 社区 / 实体类型双模式着色
+  - 局部聚焦：输入实体后高亮其邻域（ego 网络），其余节点淡出
+  - 名称搜索并自动居中到目标节点
+  - 按社区 / 类型 / 最小度数过滤
+  - 「运行布局」力导动画、「适配视图」一键全图居中、「重载」异常后一键恢复
+  - **Canvas 2D 自动降级**：当运行环境不支持 WebGL（如远程桌面 / 虚拟机 / 集显）时，自动切换为 Canvas 2D 渲染，保证任意环境都能查看全量图谱
 - **🔎 混合搜索**: 向量搜索文档分块 + 图谱实体匹配
 - **🔍 搜索**: 按名称搜索实体，按类型过滤
 
 ### 安全与性能提示
 
 - **写接口鉴权**：编辑/删除/同步等写操作受 `--token` 保护。仅本地（`127.0.0.1`）未设 token 时放行；一旦设置 token，所有写请求必须带正确令牌（URL `?token=` 或请求头 `X-Access-Token`），否则返回 `403`。**将 UI 暴露到局域网（`--host 0.0.0.0`）时强烈建议设置 `--token`**，未设置会在启动时打印醒目警告。
-- **大图谱抽样**：`/api/graph-data` 默认只返回度数最高的 500 个节点及其边（避免一次性向浏览器灌入超大图谱导致卡死），前端会提示并可一键「加载全部」。可用 `?limit=N&sample=0` 调整。
+- **大图谱抽样 vs 全量渲染**：`/api/graph-data` 默认只返回度数最高的 500 个节点及其边（避免一次性向浏览器灌入超大图谱导致卡死），前端会提示并可一键「加载全部」。可用 `?limit=N&sample=0` 调整。若需**一次性查看整张图谱**，请使用「🌐 WebGL 全量」标签页——它走独立的 `/api/graph-full` 接口，渲染全部约 11,672 节点 / 16,265 边，无需抽样。
 
 ## WWiki 双向同步 (Wiki ↔ Graph)
 

@@ -1,7 +1,7 @@
 # Knowledge Graph Builder - 开发进度记录
 
-> 最后更新: 2026-08-02
-> 当前版本: v1.12.0
+> 最后更新: 2026-08-04
+> 当前版本: v1.13.0
 
 ---
 
@@ -95,6 +95,22 @@
 - [x] **查询路径未传 config 导致 0 结果修复** (`scripts/run_rag_search.py`, v1.12.0): 查询/交互模式下 `VectorStore.load()` 未传入 `llm_config`，导致 `use_api=False`、query 向量走 TF-IDF 分支（索引为 API 版时 `_tfidf_vocab` 为 `None` → 全零查询向量 → 被相似度阈值过滤 → `(no results)`）。已让 `build_vector_store()` 与 `do_search()` 在 `load()` 时传入 `load_llm_config()`；并在 `_query_vector()` 增加 `backend=="api"` 优先判定，确保 API 索引的查询也走同一 DashScope 端点。`run_rag_search.py -k 3 "电力市场 现货交易结算机制"` 现返回 0.819/0.815/0.813 高相关结果。
 - [x] **满量 API 索引重建完成**: 运行 `python scripts/run_rag_search.py --rebuild`（建议 `python -u` 无缓冲以便实时看进度），已生成 `data/chunks/vector_index.json`：**6873 chunks、1024 维、`backend=api`**，文件约 200MB（替代旧 661MB TF-IDF 版）。本地零算力，仅消耗约 966 批次 DashScope embedding 调用。
 - [x] **沉淀为可复用 Skill `rag-vector-index-tuning`** (user 级, v1.12.0): 本次 RAG 索引构建与查询调优的完整工作流（DeepSeek 无 `/embeddings` → 改走 DashScope `text-embedding-v3`、`EMBED_MAX_ITEMS_PER_REQUEST=8` 条数上限、静默回退 loud-fix、`VectorStore.load()` 必传 config、前台无实时进度用 `python -u`+后台读日志、泛化查询漂移）已沉淀为用户级 Skill，路径 `C:\Users\Administrator\.workbuddy\skills\rag-vector-index-tuning\`（含 `SKILL.md` + `references/rag_gotchas.md`），开发期经 skill-creator 校验通过（`Skill is valid!`）。同时已生成**项目级副本**于 `H:\Work\knowledge-graph-builder\.workbuddy\skills\rag-vector-index-tuning\`，供仓库内团队共享（两副本内容一致，无硬编码用户路径）。后续遇 RAG 索引重建 / embeddings 400 / 查询 `no results` / 向量检索不准等问题可自动匹配触发。
+
+### 1.16 Web UI 全量图谱可视化 (WebGL) 与交互修复 (v1.13.0)
+
+Web UI 的图谱可视化能力全面升级，从「D3 抽样视图」扩展到「WebGL 全量图谱」，并修复了多个上线即暴露的渲染与交互缺陷。
+
+- [x] **P0 社区着色 + 过滤面板** (`scripts/serve_webui.py`): D3 抽样视图新增社区着色与过滤面板，可一键按社区 / 实体类型 / 最小度数过滤，配色区分度显著提升。
+- [x] **P1 局部图谱 + 聚焦高亮** (`scripts/serve_webui.py` + 新增 `/api/ego/<path:name>?hops=N`): 输入实体后高亮其 N 跳邻域（ego 网络），其余节点淡出；后端以 BFS 检索子图返回，降低大图浏览认知负担。
+- [x] **P2 多布局切换** (`scripts/serve_webui.py`): 抽出统一 `applyLayout()`，支持力导向 / 环形 / 网格 / 径向 / 树形五种布局，可在交互中随时切换。
+- [x] **P3 WebGL 全量渲染** (`scripts/serve_webui.py` + vendored `sigma.min.js` / `graphology.umd.min.js`): 新增「🌐 WebGL 全量」标签页，基于 sigma.js v2 + graphology 的 WebGL 渲染，**一次性绘制全部约 11,672 节点 / 16,265 边**（走独立的 `/api/graph-full` 接口，无抽样）；保留 D3 抽样视图作为轻量入口。
+- [x] **节点全灰修复** (`scripts/serve_webui.py`): sigma v2 的节点属性 `type` 是**保留字（渲染程序名）**，原代码把实体类别（PRODUCT/ORG…）写入 `type` 导致 `could not find a suitable program for node type "PRODUCT"!` 异常、整屏黑。已改为 `type: 'circle'`（默认圆点程序）+ 实体类别另存 `category`，着色统一走 `nodeReducer`/`edgeReducer`（从 `baseColor` 取色）。D3 段读 API JSON 的 `type` 为正确用法，未动。
+- [x] **黑屏 + 按钮失效修复** (`scripts/serve_webui.py`): `switchTab` 重写时漏掉 `'webgl'` 分支，导致 `wgInit()` 永不调用、`wgState` 为 null。已补 webgl 分支并纳入隐藏列表。
+- [x] **「加载中」卡死 → WebGL 检测 + Canvas 2D 降级** (`scripts/serve_webui.py`): 初始化卡在 `new Sigma()`（WebGL 初始化）。新增 `wgHasWebGL()` 检测，不支持时自动切换 Canvas 2D 渲染（D3 力导自绘，支持缩放/拖拽/聚焦/过滤/查找）；错误改为覆盖画面的红色浮层，fetch 带 `AbortController` 超时，状态栏分步可见。
+- [x] **`run_webui.bat` 启动即报错修复** (`run_webui.bat`): 原脚本用系统 `python` 而非 venv，且首版改写混入中文 + 复杂 `if/else` 块，在 cmd 按 ANSI 代码页解析时崩坏（`'Web'`/`'0.0.0]'`/`'to'` 被当命令执行）。已重写为**纯 ASCII 极简版**，优先用 `%~dp0.venv\Scripts\python.exe`，缺失才回退系统 `python`，与直接运行等价。
+- [x] **相机不居中修复** (`scripts/serve_webui.py`): sigma 相机坐标系是归一化 [0,1]（图经 `createNormalizationFunction` 归一化）。「定位」原直接传节点原始坐标（±1000）导致偏出屏幕；现先用 `renderer.normalizationFunction(node)` 映射再 `camera.animate(...)`，「适配视图」改用 `camera.animatedReset()`（= 归一化全图视图）。
+- [x] **布局中按鼠标整页消失且不可恢复修复** (`scripts/serve_webui.py`): sigma 默认开启节点拖拽（`enableDragNodes`），与力导循环每帧覆盖 `x/y` 互斥，把渲染状态搞崩；且 `step()` 无异常保护、`wgInit` 有 `inited` 守卫（切 tab 不重初始化）。已关闭布局期间 `enableDragNodes`、为 `step()` 包 `try/catch`、`wgLeave()` 销毁渲染器并复位状态（切回自动重建）、新增「重载」按钮作手动恢复入口。
+- [x] **验证**: `py_compile` 通过；抽取内联 JS 语法校验（`new Function`）通过；起服务实测 `/api/graph-full` 返回 200（11,672 节点 / 16,265 边）、页面含 `normalizationFunction`/`animatedReset`/`enableDragNodes`/`wgReload`/`wgLeave` 等新逻辑。相机数学经 sigma 源码确认（`u(t)={.5+(t.x-l)/h, .5+(t.y-c)/h}`）。像素级 WebGL 效果由用户在本地 5060 独显 + Chrome/Edge 硬件加速环境确认通过。
 
 ### 1.4 插件与扩展
 - [x] **飞书同步**: 自动拉取飞书知识库并转 Markdown (`scripts/sync_feishu.py`)

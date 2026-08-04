@@ -2,7 +2,7 @@ llm:
   provider: "DeepSeek"
   model: "deepseek-v4-flash"
   vision_model: "qwen-vl-max"
-  base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+  base_url: "https://api.deepseek.com"
   api_key: "YOUR_API_KEY1"
   # 视觉模型（qwen-vl-max）走独立的多模态后端（DashScope 兼容模式），
   # 与文本模型 DeepSeek 分离配置。

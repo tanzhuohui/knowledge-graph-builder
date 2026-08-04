@@ -111,6 +111,14 @@ def create_app(write_token=None):
     all_entities = sorted(G.nodes()) if G.nodes() else []
     all_relations = sorted(set(d.get("relation", "") for _, _, d in G.edges(data=True)))
 
+    # 社区检测映射（来自 insights.json）：实体名 -> 社区 id
+    community_map = {}
+    community_count = ins.get("community_count", 0) or 0
+    for c in ins.get("communities", []):
+        cid = c.get("community_id")
+        for m in c.get("members", []):
+            community_map[m] = cid
+
     ws = WikiSync(G, WIKI_DIR)
 
     app = Flask(__name__)
@@ -137,13 +145,20 @@ def create_app(write_token=None):
         else:
             t = str(t) or "ENTITY"
         sz = 5 + G.degree(n) * 2
-        return {"id": n, "type": t, "size": min(sz, 40)}
+        comm = community_map.get(n, -1)
+        return {"id": n, "type": t, "size": min(sz, 40),
+                "community": comm, "degree": G.degree(n)}
 
     # ---- Routes ----
 
     @app.route("/")
     def index():
         return render_template_string(INDEX_HTML)
+
+    @app.route("/vendor/<path:name>")
+    def serve_vendor(name):
+        vend = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "vendor")
+        return send_from_directory(vend, name)
 
     @app.route("/api/stats")
     def api_stats():
@@ -288,7 +303,7 @@ def create_app(write_token=None):
             top_ids = {n for n, _ in top}
             nodes_data = [_node_obj(n, attrs) for n, attrs in top]
             edges_data = [
-                {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO")}
+                {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO"), "confidence": a.get("confidence", 0)}
                 for u, v, a in G.edges(data=True)
                 if u in top_ids and v in top_ids
             ]
@@ -296,7 +311,7 @@ def create_app(write_token=None):
         else:
             nodes_data = [_node_obj(n, attrs) for n, attrs in nodes_list]
             edges_data = [
-                {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO")}
+                {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO"), "confidence": a.get("confidence", 0)}
                 for u, v, a in G.edges(data=True)
             ]
             sampled = False
@@ -307,6 +322,57 @@ def create_app(write_token=None):
             "sampled": sampled,
             "total_nodes": G.number_of_nodes(),
             "total_edges": G.number_of_edges(),
+        })
+
+    @app.route("/api/graph-full")
+    def api_graph_full():
+        """返回完整图谱（全部节点/边），供 WebGL 全量渲染使用，不做采样。"""
+        nodes_data = [_node_obj(n, attrs) for n, attrs in G.nodes(data=True)]
+        edges_data = [
+            {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO"),
+             "confidence": a.get("confidence", 0)}
+            for u, v, a in G.edges(data=True)
+        ]
+        return jsonify({
+            "nodes": nodes_data,
+            "edges": edges_data,
+            "sampled": False,
+            "total_nodes": G.number_of_nodes(),
+            "total_edges": G.number_of_edges(),
+        })
+
+    @app.route("/api/ego/<path:name>")
+    def api_ego(name):
+        """返回以 name 为中心的 ego 邻域子图（N 跳）。用于「局部图谱」视图。"""
+        hops = int(request.args.get("hops", 2))
+        hops = max(1, min(hops, 3))
+        if name not in G:
+            return jsonify({"error": "Entity not found"}), 404
+
+        visited = {name}
+        frontier = {name}
+        for _ in range(hops):
+            nxt = set()
+            for n in frontier:
+                for nb in set(G.successors(n)) | set(G.predecessors(n)):
+                    if nb not in visited:
+                        visited.add(nb)
+                        nxt.add(nb)
+            frontier = nxt
+
+        sub = G.subgraph(visited)
+        nodes_data = [_node_obj(n, sub.nodes[n]) for n in sub.nodes()]
+        edges_data = [
+            {"source": u, "target": v, "relation": a.get("relation", "RELATED_TO"), "confidence": a.get("confidence", 0)}
+            for u, v, a in sub.edges(data=True)
+        ]
+        return jsonify({
+            "nodes": nodes_data,
+            "edges": edges_data,
+            "center": name,
+            "hops": hops,
+            "sampled": False,
+            "total_nodes": G.number_of_nodes(),
         })
 
     # ---- RAG Search ----
@@ -392,6 +458,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Knowledge Graph Viewer</title>
 <script src="https://d3js.org/d3.v7.min.js"></script>
+<!-- P3: WebGL 全量渲染库（本地 vendor，避免 CDN 依赖） -->
+<script src="/vendor/graphology.umd.min.js"></script>
+<script src="/vendor/sigma.min.js"></script>
 <style>
 * { margin: 0; padding: 0; box-sizing: border-box; }
 body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f5f5f5; color: #333; }
@@ -462,25 +531,121 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
       <div class="tab active" onclick="switchTab('dashboard',this)">📊 概览</div>
       <div class="tab" onclick="switchTab('detail',this)">📄 详情 / 编辑</div>
       <div class="tab" onclick="switchTab('graph',this)">🔗 图谱</div>
+      <div class="tab" onclick="switchTab('webgl',this)">🌐 WebGL 全量</div>
       <div class="tab" onclick="switchTab('rag',this)">🔎 混合搜索</div>
     </div>
     <div class="content">
       <div id="dashboard" class="dashboard active"></div>
       <div id="detail" class="detail"><div class="loading">选择一个实体查看详情</div></div>
-      <div id="graph" class="graph-viz"><div id="graph-canvas"></div></div>
+      <div id="graph" class="graph-viz">
+        <div id="graph-controls" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 12px;background:#fff;border-bottom:1px solid #ddd;font-size:12px">
+          <label>视图
+            <select id="g-view-mode" onchange="onViewModeChange()">
+              <option value="global">全局</option>
+              <option value="local">局部(ego)</option>
+            </select>
+          </label>
+          <label>跳数
+            <select id="g-hops" onchange="if(document.getElementById('g-view-mode').value==='local') drawGraph(false)">
+              <option value="1">1 跳</option>
+              <option value="2" selected>2 跳</option>
+              <option value="3">3 跳</option>
+            </select>
+          </label>
+          <label>中心: <span id="g-center-name" style="color:#4a90d9;font-weight:600">—</span></label>
+          <label>着色
+            <select id="g-color-mode" onchange="drawGraph(false)">
+              <option value="type">按类型</option>
+              <option value="community">按社区</option>
+            </select>
+          </label>
+          <label>布局
+            <select id="g-layout" onchange="drawGraph(false)">
+              <option value="force" selected>力导向</option>
+              <option value="circle">圆形</option>
+              <option value="radial">径向(中心/hub)</option>
+              <option value="grid">网格</option>
+              <option value="tree">层级树</option>
+            </select>
+          </label>
+          <label>类型
+            <select id="g-type-filter" onchange="drawGraph(false)"><option value="">所有类型</option></select>
+          </label>
+          <label>社区
+            <select id="g-comm-filter" onchange="drawGraph(false)"><option value="">所有社区</option></select>
+          </label>
+          <label>关系
+            <select id="g-rel-filter" onchange="drawGraph(false)"><option value="">所有关系</option></select>
+          </label>
+          <label>最小度数 <span id="g-deg-val">0</span>
+            <input id="g-min-degree" type="range" min="0" value="0" oninput="document.getElementById('g-deg-val').textContent=this.value" onchange="drawGraph(false)" style="vertical-align:middle">
+          </label>
+          <label><input type="checkbox" id="g-edge-labels" onchange="drawGraph(false)"> 边标签</label>
+          <label><input type="checkbox" id="g-edge-weight" checked onchange="drawGraph(false)"> 边宽∝置信</label>
+          <button class="edit-btn" onclick="drawGraph(false)">重绘</button>
+        </div>
+        <div id="graph-canvas"></div>
+      </div>
+      <div id="webgl" class="graph-viz" style="position:relative">
+        <div id="webgl-controls" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 12px;background:#fff;border-bottom:1px solid #ddd;font-size:12px">
+          <button class="edit-btn" id="wg-run" onclick="wgToggle()">▶ 运行布局</button>
+          <button class="edit-btn" onclick="wgFit()">适配视图</button>
+          <label>着色
+            <select id="wg-color-mode" onchange="wgRecolor(false)">
+              <option value="community">按社区</option>
+              <option value="type">按类型</option>
+            </select>
+          </label>
+          <label>最小度数 <span id="wg-deg-val">0</span>
+            <input id="wg-min-degree" type="range" min="0" value="0" oninput="document.getElementById('wg-deg-val').textContent=this.value" onchange="wgApplyFilter()" style="vertical-align:middle">
+          </label>
+          <input id="wg-search" type="text" placeholder="查找实体并居中" style="width:200px" onkeydown="if(event.key==='Enter')wgSearch()">
+          <button class="edit-btn" onclick="wgSearch()">定位</button>
+          <button class="edit-btn" onclick="wgReload()">重载</button>
+          <span id="wg-status" style="color:#888"></span>
+        </div>
+        <div id="webgl-canvas" style="position:relative;width:100%;height:calc(100vh - 110px);background:#0b1021"></div>
+        <div id="webgl-error" style="display:none;position:absolute;top:96px;left:12px;right:12px;z-index:60;background:rgba(192,57,43,0.12);border:1px solid #c0392b;border-radius:6px;padding:12px 16px;color:#c0392b;font-size:13px"></div>
+      </div>
       <div id="rag" class="detail"></div>
     </div>
   </div>
 </div>
 <script>
 let state = { entity: null, editing: false };
+let focusNode = null;
 
 function switchTab(name, el) {
+  if (name !== 'webgl' && wgState && wgState.inited) wgLeave();
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
   el.classList.add('active');
-  document.querySelectorAll('#dashboard,#detail,#graph').forEach(d => d.classList.remove('active'));
+  document.querySelectorAll('#dashboard,#detail,#graph,#webgl').forEach(d => d.classList.remove('active'));
   document.getElementById(name).classList.add('active');
   if (name === 'graph') setTimeout(drawGraph, 100);
+  if (name === 'webgl') setTimeout(wgInit, 120);
+}
+
+// 离开 WebGL tab 时彻底释放渲染器并复位 inited，使切回时能重新初始化（解决「切回不恢复」）
+function wgLeave() {
+  wgStopLayout();
+  try { if (wgState.renderer) wgState.renderer.kill(); } catch (e) {}
+  wgState.inited = false;
+  wgState.renderer = null;
+  wgState.graph = null;
+  wgState.sim = null;
+  wgState.nodes = null;
+}
+
+// 手动「重载」：强行重建 WebGL 视图，作为任何异常后的恢复入口
+function wgReload() {
+  wgStopLayout();
+  try { if (wgState.renderer) wgState.renderer.kill(); } catch (e) {}
+  wgState.inited = false;
+  wgState.renderer = null;
+  wgState.graph = null;
+  wgState.sim = null;
+  wgState.nodes = null;
+  wgInit();
 }
 
 // ---- Dashboard ----
@@ -539,6 +704,9 @@ function loadEntities(page) {
 function selectEntity(name) {
   state.entity = name;
   state.editing = false;
+  focusNode = name;
+  const cn = document.getElementById('g-center-name');
+  if (cn) cn.textContent = name;
   switchTab('detail', document.querySelector('.tab:nth-child(2)'));
   document.querySelectorAll('.entity-item').forEach(e => e.classList.remove('active'));
   const items = document.querySelectorAll('.entity-item');
@@ -740,68 +908,338 @@ function syncWiki(name) {
 }
 
 // ---- Graph Viz ----
+function ensureGraphControls() {
+  if (window._gcReady) return;
+  window._gcReady = true;
+  fetch('/api/relations').then(r=>r.json()).then(rels => {
+    const sel = document.getElementById('g-rel-filter');
+    if (sel) sel.innerHTML += rels.filter(Boolean).map(r => `<option value="${escapeHtml(r)}">${escapeHtml(r)}</option>`).join('');
+  });
+  fetch('/api/insights').then(r=>r.json()).then(ins => {
+    const sel = document.getElementById('g-comm-filter');
+    if (sel) sel.innerHTML += (ins.communities || []).map(c => `<option value="${c.community_id}">社区 #${c.community_id} (${c.members.length})</option>`).join('');
+  });
+}
+
+let graphSelections = null;
+
 function drawGraph(full) {
+  ensureGraphControls();
   const el = document.getElementById('graph-canvas');
   el.style.position = 'relative';
   el.innerHTML = '';
 
+  const viewMode = document.getElementById('g-view-mode').value;
+  if (viewMode === 'local') {
+    if (!focusNode) {
+      el.innerHTML = '<div class="loading">在左侧『实体搜索』选一个实体，或在图谱中点击节点，即可查看其局部图谱（ego 邻域）。</div>';
+      return;
+    }
+    const hops = parseInt(document.getElementById('g-hops').value) || 2;
+    fetch('/api/ego/' + encodeURIComponent(focusNode) + '?hops=' + hops).then(r=>r.json()).then(data => {
+      if (data.error) { el.innerHTML = '<div class="error">' + data.error + '</div>'; return; }
+      renderGraph(data, {isEgo:true, center: focusNode});
+    });
+    return;
+  }
+
   const params = full ? '?sample=0' : '?sample=1&limit=500';
   fetch('/api/graph-data' + params).then(r=>r.json()).then(data => {
     if (!data.nodes.length) { el.innerHTML = '<div class="loading">图谱为空</div>'; return; }
-
-    if (data.sampled) {
-      const banner = document.createElement('div');
-      banner.style.cssText = 'position:absolute;top:8px;left:8px;z-index:10;background:#fffbe6;border:1px solid #ffe58f;padding:6px 10px;border-radius:6px;font-size:12px;max-width:60%';
-      banner.innerHTML = `仅显示度数最高的 ${data.nodes.length} / ${data.total_nodes} 个节点（避免一次性加载超大图谱）。`
-        + ` <a href="#" onclick="drawGraph(true);return false" style="color:#4a90d9">加载全部 ${data.total_nodes} 个</a>`;
-      el.appendChild(banner);
-    }
-
-    const w = el.clientWidth || 900;
-    const h = el.clientHeight || 600;
-
-    const svg = d3.select(el).append('svg').attr('width', w).attr('height', h)
-      .call(d3.zoom().on('zoom', (e) => g.attr('transform', e.transform)));
-
-    const g = svg.append('g');
-
-    const nodes = data.nodes.map(n => ({...n}));
-    const edges = data.edges.map(e => ({source: e.source, target: e.target, relation: e.relation}));
-
-    const color = d3.scaleOrdinal(d3.schemeCategory10);
-
-    const sim = d3.forceSimulation(nodes)
-      .force('link', d3.forceLink(edges).id(d => d.id).distance(100))
-      .force('charge', d3.forceManyBody().strength(-300))
-      .force('center', d3.forceCenter(w/2, h/2))
-      .force('collision', d3.forceCollide().radius(d => d.size + 10));
-
-    const link = g.append('g').selectAll('line').data(edges).join('line')
-      .attr('stroke', '#ccc').attr('stroke-width', 1).attr('stroke-opacity', 0.6);
-
-    const node = g.append('g').selectAll('circle').data(nodes).join('circle')
-      .attr('r', d => Math.max(4, d.size / 2))
-      .attr('fill', d => color(d.type))
-      .attr('stroke', '#fff').attr('stroke-width', 1.5)
-      .call(d3.drag()
-        .on('start', (e, d) => { if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
-        .on('drag', (e, d) => { d.fx = e.x; d.fy = e.y; })
-        .on('end', (e, d) => { if (!e.active) sim.alphaTarget(0); d.fx = null; d.fy = null; })
-      )
-      .on('click', (e, d) => { selectEntity(d.id); })
-      .append('title').text(d => d.id);
-
-    const label = g.append('g').selectAll('text').data(nodes).join('text')
-      .text(d => d.id.length > 15 ? d.id.slice(0, 15) + '...' : d.id)
-      .attr('font-size', '10px').attr('dx', 8).attr('dy', 4);
-
-    sim.on('tick', () => {
-      link.attr('x1', d => d.source.x).attr('y1', d => d.source.y)
-          .attr('x2', d => d.target.x).attr('y2', d => d.target.y);
-      node.attr('cx', d => d.x).attr('cy', d => d.y);
-      label.attr('x', d => d.x).attr('y', d => d.y);
-    });
+    renderGraph(data, {isEgo:false, center: null});
   });
+}
+
+// ---- 多布局（P2）----
+function _adjOf(nodes, edges) {
+  const adj = {}; nodes.forEach(n => adj[n.id] = []);
+  edges.forEach(e => {
+    const s = (typeof e.source === 'object') ? e.source.id : e.source;
+    const t = (typeof e.target === 'object') ? e.target.id : e.target;
+    if (adj[s]) adj[s].push(t);
+    if (adj[t]) adj[t].push(s);
+  });
+  return adj;
+}
+function _pickRoot(nodes, opts) {
+  if (opts.center) return opts.center;
+  let best = nodes[0];
+  nodes.forEach(n => { if ((n.degree || 0) > (best.degree || 0)) best = n; });
+  return best ? best.id : null;
+}
+function _computeCircle(nodes, w, h) {
+  const cx = w/2, cy = h/2, r = Math.min(w, h)/2 * 0.85;
+  const N = nodes.length || 1; const pos = {};
+  nodes.forEach((n, i) => { const a = 2*Math.PI*i/N - Math.PI/2; pos[n.id] = { x: cx + r*Math.cos(a), y: cy + r*Math.sin(a) }; });
+  return pos;
+}
+function _computeGrid(nodes, w, h) {
+  const N = nodes.length || 1; const cols = Math.ceil(Math.sqrt(N));
+  const mx = 40, my = 40;
+  const cw = (w - 2*mx) / Math.max(cols, 1);
+  const rows = Math.ceil(N/cols); const rh = (h - 2*my) / Math.max(rows, 1);
+  const pos = {};
+  nodes.forEach((n, i) => { const c = i % cols, r = Math.floor(i/cols); pos[n.id] = { x: mx + c*cw + cw/2, y: my + r*rh + rh/2 }; });
+  return pos;
+}
+function _computeRadial(nodes, edges, rootId, w, h) {
+  const adj = _adjOf(nodes, edges);
+  const depth = {}; const q = [rootId]; depth[rootId] = 0;
+  while (q.length) { const cur = q.shift(); (adj[cur] || []).forEach(nb => { if (depth[nb] === undefined) { depth[nb] = depth[cur]+1; q.push(nb); } }); }
+  nodes.forEach(n => { if (depth[n.id] === undefined) depth[n.id] = (Object.keys(depth).length || 1); });
+  const maxD = Math.max(...Object.values(depth), 1);
+  const byDepth = {}; nodes.forEach(n => { const d = depth[n.id]; (byDepth[d] = byDepth[d] || []).push(n.id); });
+  const cx = w/2, cy = h/2, maxR = Math.min(w, h)/2 * 0.85; const pos = {};
+  Object.keys(byDepth).forEach(d => {
+    const arr = byDepth[d]; const r = d == 0 ? 0 : maxR * (d/maxD);
+    arr.forEach((id, i) => { const a = (2*Math.PI*i/arr.length) - Math.PI/2; pos[id] = { x: cx + r*Math.cos(a), y: cy + r*Math.sin(a) }; });
+  });
+  return pos;
+}
+function _computeTree(nodes, edges, rootId, w, h) {
+  const adj = _adjOf(nodes, edges);
+  const parent = {}; const childMap = {}; const visited = {}; const q = [rootId]; visited[rootId] = true; parent[rootId] = null;
+  while (q.length) { const cur = q.shift(); (adj[cur] || []).forEach(nb => { if (!visited[nb]) { visited[nb] = true; parent[nb] = cur; (childMap[cur] = childMap[cur] || []).push(nb); q.push(nb); } }); }
+  function build(id) { return { id, children: (childMap[id] || []).map(build) }; }
+  const root = d3.hierarchy(build(rootId));
+  d3.tree().size([Math.max(w-80, 10), Math.max(h-80, 10)])(root);
+  const pos = {}; root.each(d => { pos[d.data.id] = { x: (d.x || 0) + 40, y: (d.y || 0) + 40 }; });
+  let k = 0;
+  nodes.forEach(n => { if (pos[n.id] === undefined) { pos[n.id] = { x: 30 + (k % Math.max(Math.floor(w/30), 1))*30, y: h - 20 }; k++; } });
+  return pos;
+}
+function applyLayout(layout, nodes, edges, w, h, opts) {
+  let pos = null;
+  if (layout === 'circle') pos = _computeCircle(nodes, w, h);
+  else if (layout === 'grid') pos = _computeGrid(nodes, w, h);
+  else if (layout === 'radial') { const root = _pickRoot(nodes, opts); pos = _computeRadial(nodes, edges, root, w, h); }
+  else if (layout === 'tree') { const root = _pickRoot(nodes, opts); pos = _computeTree(nodes, edges, root, w, h); }
+  if (!pos) return false;
+  nodes.forEach(n => { const p = pos[n.id] || { x: w/2, y: h/2 }; n.x = p.x; n.y = p.y; n.fx = p.x; n.fy = p.y; });
+  return true;
+}
+
+function renderGraph(data, opts) {
+  const el = document.getElementById('graph-canvas');
+
+  const colorMode = document.getElementById('g-color-mode').value;
+  const typeF = document.getElementById('g-type-filter').value;
+  const commF = document.getElementById('g-comm-filter').value;
+  const relF = document.getElementById('g-rel-filter').value;
+  const minDeg = parseInt(document.getElementById('g-min-degree').value) || 0;
+  const showLabels = document.getElementById('g-edge-labels').checked;
+  const edgeWeight = document.getElementById('g-edge-weight').checked;
+
+  // 类型过滤下拉（用当前数据填充一次）
+  const gtf = document.getElementById('g-type-filter');
+  if (gtf && !gtf.dataset.filled) {
+    const types = [...new Set(data.nodes.map(n => n.type))].sort();
+    gtf.innerHTML += types.map(t => `<option value="${escapeHtml(t)}">${escapeHtml(t)}</option>`).join('');
+    gtf.dataset.filled = '1';
+  }
+  const slider = document.getElementById('g-min-degree');
+  if (slider) slider.max = Math.max(...data.nodes.map(n => n.degree || 0), 1);
+
+  let nodes, edges;
+  if (opts.isEgo) {
+    // 局部模式：保留完整 ego 邻域，仅按关系类型过滤
+    nodes = data.nodes.slice();
+    const keep = new Set(nodes.map(n => n.id));
+    edges = data.edges.filter(e => keep.has(e.source) && keep.has(e.target) && (relF === '' || e.relation === relF));
+  } else {
+    nodes = data.nodes.filter(n =>
+      (typeF === '' || (n.type||'').split(', ').includes(typeF)) &&
+      (commF === '' || String(n.community) === String(commF)) &&
+      (n.degree || 0) >= minDeg
+    );
+    const keep = new Set(nodes.map(n => n.id));
+    edges = data.edges.filter(e =>
+      keep.has(e.source) && keep.has(e.target) &&
+      (relF === '' || e.relation === relF)
+    );
+  }
+
+  if (data.sampled && !opts.isEgo) {
+    const banner = document.createElement('div');
+    banner.style.cssText = 'position:absolute;top:8px;left:8px;z-index:10;background:#fffbe6;border:1px solid #ffe58f;padding:6px 10px;border-radius:6px;font-size:12px;max-width:60%';
+    banner.innerHTML = `仅显示度数最高的 ${nodes.length} / ${data.total_nodes} 个节点。` 
+      + ` <a href="#" onclick="drawGraph(true);return false" style="color:#4a90d9">加载全部 ${data.total_nodes} 个</a>`;
+    el.appendChild(banner);
+  }
+
+  const w = el.clientWidth || 900;
+  const h = el.clientHeight || 600;
+
+  const svg = d3.select(el).append('svg').attr('width', w).attr('height', h)
+    .call(d3.zoom().on('zoom', (e) => g.attr('transform', e.transform)));
+  const g = svg.append('g');
+
+  let nodeColor;
+  const legendItems = [];
+  if (colorMode === 'community') {
+    const commIds = [...new Set(nodes.map(n => n.community))].filter(c => c >= 0).sort((a,b)=>a-b);
+    const palette = d3.quantize(d3.interpolateRainbow, Math.max(commIds.length, 1));
+    const scale = d3.scaleOrdinal().domain(commIds.map(String)).range(palette);
+    nodeColor = d => d.community >= 0 ? scale(String(d.community)) : '#bbbbbb';
+    commIds.forEach((c,i) => legendItems.push({label:'社区 #'+c, color:palette[i]}));
+    legendItems.push({label:'未分类', color:'#bbbbbb'});
+  } else {
+    const types = [...new Set(nodes.map(n => n.type))].sort();
+    const scale = d3.scaleOrdinal().domain(types).range(d3.schemeCategory10);
+    nodeColor = d => scale(d.type);
+    types.forEach(t => legendItems.push({label:t, color:scale(t)}));
+  }
+
+  const layout = document.getElementById('g-layout').value;
+  const fixed = applyLayout(layout, nodes, edges, w, h, opts);
+
+  const sim = d3.forceSimulation(nodes)
+    .force('link', d3.forceLink(edges).id(d => d.id).distance(100).strength(fixed ? 0 : 1))
+    .force('charge', d3.forceManyBody().strength(fixed ? 0 : -300))
+    .force('center', d3.forceCenter(w/2, h/2))
+    .force('collision', d3.forceCollide().radius(d => d.size + 10));
+
+  const link = g.append('g').selectAll('line').data(edges).join('line')
+    .attr('stroke', '#999')
+    .attr('stroke-width', d => edgeWeight ? (1 + (d.confidence||0) * 3) : 1)
+    .attr('stroke-opacity', d => edgeWeight ? (0.25 + (d.confidence||0) * 0.6) : 0.5);
+
+  const linkLabels = g.append('g').selectAll('text').data(showLabels ? edges : []).join('text')
+    .text(d => d.relation)
+    .attr('font-size', '8px').attr('fill', '#888').attr('text-anchor', 'middle');
+
+  const isCenter = (d) => opts.isEgo && opts.center && d.id === opts.center;
+  const node = g.append('g').selectAll('circle').data(nodes).join('circle')
+    .attr('r', d => Math.max(4, d.size / 2) * (isCenter(d) ? 1.6 : 1))
+    .attr('fill', d => nodeColor(d))
+    .attr('stroke', d => isCenter(d) ? '#333' : '#fff')
+    .attr('stroke-width', d => isCenter(d) ? 3 : 1.5)
+    .call(d3.drag()
+      .on('start', (e, d) => { if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
+      .on('drag', (e, d) => { d.fx = e.x; d.fy = e.y; })
+      .on('end', (e, d) => { if (!e.active) sim.alphaTarget(0); d.fx = null; d.fy = null; })
+    )
+    .on('click', (e, d) => { e.stopPropagation(); onNodeClick(e, d); })
+    .append('title').text(d => `${d.id}\n类型: ${d.type}\n社区: #${d.community}\n度数: ${d.degree}`);
+
+  const label = g.append('g').selectAll('text').data(nodes).join('text')
+    .text(d => d.id.length > 15 ? d.id.slice(0, 15) + '...' : d.id)
+    .attr('font-size', '10px').attr('dx', 8).attr('dy', 4);
+
+  // 点击空白背景：取消高亮
+  svg.on('click', (e) => {
+    if (e.target === svg.node()) {
+      if (graphSelections) {
+        graphSelections.nodeSel
+          .attr('opacity', 1)
+          .attr('stroke', d => (graphSelections.center && d.id === graphSelections.center) ? '#333' : '#fff')
+          .attr('stroke-width', d => (graphSelections.center && d.id === graphSelections.center) ? 3 : 1.5);
+        graphSelections.labelSel.attr('opacity', 1);
+        graphSelections.linkSel.attr('stroke-opacity', d => graphSelections.edgeWeight ? (0.25 + (d.confidence||0) * 0.6) : 0.5);
+      }
+      closeNodePopover();
+    }
+  });
+
+  function updatePositions() {
+    link.attr('x1', d => d.source.x).attr('y1', d => d.source.y)
+        .attr('x2', d => d.target.x).attr('y2', d => d.target.y);
+    linkLabels.attr('x', d => (d.source.x + d.target.x)/2).attr('y', d => (d.source.y + d.target.y)/2);
+    node.attr('cx', d => d.x).attr('cy', d => d.y);
+    label.attr('x', d => d.x).attr('y', d => d.y);
+  }
+
+  if (fixed) { sim.stop(); updatePositions(); }
+  else { sim.on('tick', updatePositions); }
+
+  // 图例
+  const lg = svg.append('g').attr('transform', `translate(10, ${h - 14 - legendItems.length*16})`);
+  legendItems.forEach((it, i) => {
+    lg.append('rect').attr('x',0).attr('y',i*16).attr('width',12).attr('height',12).attr('fill',it.color).attr('stroke','#ddd');
+    lg.append('text').attr('x',16).attr('y',i*16+10).attr('font-size','11px').attr('fill','#555').text(it.label);
+  });
+
+  graphSelections = { nodeSel: node, linkSel: link, labelSel: label, linkLabelSel: linkLabels,
+                      nodes, edges, edgeWeight, center: opts.center };
+}
+
+function onNodeClick(e, d) {
+  focusNode = d.id;
+  const cn = document.getElementById('g-center-name');
+  if (cn) cn.textContent = d.id;
+  showNodePopover(d, e);
+  const vm = document.getElementById('g-view-mode').value;
+  if (vm === 'local') {
+    drawGraph(false);
+  } else {
+    applyFocusHighlight(d.id);
+  }
+}
+
+function applyFocusHighlight(centerId) {
+  if (!graphSelections) return;
+  const s = graphSelections;
+  const nb = new Set([centerId]);
+  s.edges.forEach(e => {
+    const src = e.source.id !== undefined ? e.source.id : e.source;
+    const tgt = e.target.id !== undefined ? e.target.id : e.target;
+    if (src === centerId) nb.add(tgt);
+    if (tgt === centerId) nb.add(src);
+  });
+  s.nodeSel
+    .attr('opacity', n => nb.has(n.id) ? 1 : 0.12)
+    .attr('stroke', n => n.id === centerId ? '#333' : '#fff')
+    .attr('stroke-width', n => n.id === centerId ? 3 : 1.5);
+  s.labelSel.attr('opacity', n => nb.has(n.id) ? 1 : 0.12);
+  s.linkSel.attr('stroke-opacity', e => {
+    const src = e.source.id !== undefined ? e.source.id : e.source;
+    const tgt = e.target.id !== undefined ? e.target.id : e.target;
+    return (src === centerId || tgt === centerId) ? (s.edgeWeight ? 0.8 : 0.6) : 0.04;
+  });
+}
+
+function showNodePopover(d, e) {
+  const el = document.getElementById('graph-canvas');
+  const old = document.getElementById('node-popover');
+  if (old) old.remove();
+  const div = document.createElement('div');
+  div.id = 'node-popover';
+  div.style.cssText = 'position:absolute;z-index:30;background:#fff;border:1px solid #ddd;box-shadow:0 2px 10px rgba(0,0,0,.18);border-radius:6px;padding:8px 10px;font-size:12px;max-width:240px';
+  div.innerHTML = `<div style="font-weight:600;margin-bottom:6px">${escapeHtml(d.id)}</div>
+    <div style="display:flex;gap:6px">
+      <button class="edit-btn" onclick="selectEntity('${escapeStr(d.id)}');closeNodePopover()">详情</button>
+      <button class="edit-btn" onclick="setLocalCenter('${escapeStr(d.id)}')">局部中心</button>
+    </div>`;
+  el.appendChild(div);
+  const rect = el.getBoundingClientRect();
+  div.style.left = ((e.clientX - rect.left) + 10) + 'px';
+  div.style.top = ((e.clientY - rect.top) + 10) + 'px';
+}
+
+function closeNodePopover() {
+  const o = document.getElementById('node-popover');
+  if (o) o.remove();
+}
+
+function setLocalCenter(name) {
+  focusNode = name;
+  const cn = document.getElementById('g-center-name');
+  if (cn) cn.textContent = name;
+  document.getElementById('g-view-mode').value = 'local';
+  document.getElementById('g-hops').value = document.getElementById('g-hops').value || '2';
+  closeNodePopover();
+  drawGraph(false);
+}
+
+function onViewModeChange() {
+  const vm = document.getElementById('g-view-mode').value;
+  if (vm === 'local' && !focusNode && state.entity) {
+    focusNode = state.entity;
+    const cn = document.getElementById('g-center-name');
+    if (cn) cn.textContent = focusNode;
+  }
+  closeNodePopover();
+  drawGraph(false);
 }
 
 // ---- RAG Search ----
@@ -863,11 +1301,12 @@ function doRagSearch() {
 const origSwitchTab = window.switchTab;
 window.switchTab = function(name, el) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-  el.classList.add('active');
-  document.querySelectorAll('#dashboard,#detail,#graph,#rag').forEach(d => d.classList.remove('active'));
+  if (el) el.classList.add('active');
+  document.querySelectorAll('#dashboard,#detail,#graph,#webgl,#rag').forEach(d => d.classList.remove('active'));
   document.getElementById(name).classList.add('active');
   if (name === 'rag') { switchTabRag(); }
   if (name === 'graph') setTimeout(drawGraph, 100);
+  if (name === 'webgl') wgInit();
 };
 
 // ---- Utilities ----
@@ -877,6 +1316,391 @@ function authParam() {
 }
 function escapeHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
 function escapeStr(s) { return String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
+
+// ---- P3: WebGL 全量渲染（sigma.js + graphology + d3-force 布局）----
+let wgState = { inited:false, renderer:null, graph:null, sim:null, nodes:null, running:false, timer:null, focus:null, minDeg:0, nb:null };
+
+function wgShowError(msg) {
+  const e = document.getElementById('webgl-error');
+  const st = document.getElementById('wg-status');
+  if (st) { st.style.color = '#c0392b'; st.textContent = '❌ ' + msg; }
+  if (e) { e.style.display = 'block'; e.innerHTML = msg; }
+}
+
+function wgInit() {
+  if (wgState.inited) return;
+  if (typeof Sigma === 'undefined' || typeof graphology === 'undefined') {
+    wgShowError('⚠️ 未能加载 WebGL 渲染库（sigma.js / graphology）。请确认 /vendor/sigma.min.js 与 /vendor/graphology.umd.min.js 存在且浏览器可访问。');
+    return;
+  }
+  wgState.inited = true;
+  const setStatus = (t, color) => { const st = document.getElementById('wg-status'); if (st) { st.textContent = t; st.style.color = color || '#888'; } };
+  setStatus('加载全量图谱中…');
+  const controller = ('AbortController' in window) ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), 30000) : null;
+  const opts = controller ? { signal: controller.signal } : {};
+  fetch('/api/graph-full', opts)
+    .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+    .then(data => {
+      if (timer) clearTimeout(timer);
+      if (!data.nodes || !data.nodes.length) { setStatus('图谱为空'); return; }
+      setStatus('已获取 ' + data.nodes.length + ' 节点，正在构建图结构…');
+      setTimeout(() => {
+        if (wgHasWebGL()) buildWebGL(data, setStatus);
+        else buildCanvas(data, setStatus);
+      }, 30);
+    })
+    .catch(err => {
+      if (timer) clearTimeout(timer);
+      wgShowError('加载失败：' + (err && err.message ? err.message : err));
+    });
+}
+
+function buildWebGL(data, setStatus) {
+  try {
+    const Graph = graphology.Graph;
+    const g = new Graph();
+    const N = data.nodes.length;
+    const R = (Math.sqrt(N) * 30) || 300;
+    data.nodes.forEach((n, i) => {
+      const a = 2 * Math.PI * i / N;
+      g.addNode(n.id, {
+        x: R * Math.cos(a), y: R * Math.sin(a),
+        size: Math.max(2, Math.sqrt(n.degree || 1)),
+        label: n.id, type: 'circle', category: n.type, community: n.community, degree: n.degree,
+        baseColor: '#888888'
+      });
+    });
+    data.edges.forEach(e => {
+      if (g.hasNode(e.source) && g.hasNode(e.target) && e.source !== e.target && !g.hasEdge(e.source, e.target)) {
+        g.addEdge(e.source, e.target, { size: 0.5 });
+      }
+    });
+    wgState.graph = g;
+    wgState.minDeg = 0;
+    wgState.focus = null;
+    wgState.nb = null;
+    wgRecolor(true);
+    if (setStatus) setStatus('图结构就绪（' + N + ' 节点 / ' + g.edges().length + ' 边），正在初始化 WebGL 渲染器（首次渲染 1 万+ 节点可能需要若干秒）…');
+    // 让 UI 先刷新状态，再进入可能耗时的 Sigma 首帧渲染
+    setTimeout(() => {
+      try {
+        const container = document.getElementById('webgl-canvas');
+        const renderer = new Sigma(g, container, {
+          renderEdgeLabels: false,
+          defaultNodeColor: '#888888',
+          defaultEdgeColor: 'rgba(160,160,180,0.25)',
+          labelColor: '#ffffff',
+          labelRenderedSizeThreshold: 6,
+          zIndex: true,
+          allowInvalidContainer: true,
+          enableDragNodes: false,
+          nodeReducer: (node, data) => {
+            const res = Object.assign({}, data);
+            if ((data.degree || 0) < (wgState.minDeg || 0)) { res.hidden = true; return res; }
+            const base = data.baseColor || '#888888';
+            if (wgState.focus) {
+              if (node === wgState.focus) res.color = '#ffffff';
+              else if (wgState.nb && wgState.nb.has(node)) res.color = base;
+              else res.color = 'rgba(120,120,140,0.12)';
+            } else { res.color = base; }
+            return res;
+          },
+          edgeReducer: (edge, data) => {
+            const res = Object.assign({}, data);
+            if (wgState.focus) {
+              const s = g.source(edge), t = g.target(edge);
+              res.color = (s === wgState.focus || t === wgState.focus)
+                ? 'rgba(120,200,255,0.7)' : 'rgba(120,120,140,0.05)';
+            } else { res.color = 'rgba(160,160,180,0.25)'; }
+            return res;
+          },
+        });
+        wgState.renderer = renderer;
+        wgState.renderer.refresh();
+        const nodes = g.nodes().map(id => ({ id, x: g.getNodeAttribute(id, 'x'), y: g.getNodeAttribute(id, 'y') }));
+        const links = g.edges().map(e => ({ source: g.source(e), target: g.target(e) }));
+        wgState.nodes = nodes;
+        wgState.sim = d3.forceSimulation(nodes)
+          .force('link', d3.forceLink(links).id(d => d.id).distance(30).strength(0.2))
+          .force('charge', d3.forceManyBody().strength(-30).distanceMax(200))
+          .force('center', d3.forceCenter(0, 0))
+          .force('collide', d3.forceCollide().radius(d => (d.size || 3) + 2))
+          .stop();
+        renderer.on('clickNode', ({ node }) => wgFocus(node));
+        renderer.on('clickStage', () => wgClearFocus());
+        wgFit();
+        if (setStatus) setStatus('已加载 ' + N + ' 节点 / ' + g.edges().length + ' 边（WebGL）。点击「运行布局」开始力导向。');
+      } catch (e2) {
+        wgShowError('WebGL 渲染初始化失败：' + (e2 && e2.message ? e2.message : e2) + '。请确认浏览器支持 WebGL（建议使用 Chrome / Edge 并开启硬件加速）。');
+      }
+    }, 30);
+  } catch (e) {
+    wgShowError('构建图谱失败：' + (e && e.message ? e.message : e));
+  }
+}
+
+function wgHasWebGL() {
+  try {
+    const c = document.createElement('canvas');
+    return !!(window.WebGLRenderingContext && (c.getContext('webgl') || c.getContext('experimental-webgl')));
+  } catch (e) { return false; }
+}
+
+// Canvas 2D 降级渲染器（当浏览器/环境不支持 WebGL 时使用，可承载全量节点）
+function buildCanvas(data, setStatus) {
+  try {
+    const container = document.getElementById('webgl-canvas');
+    const W = container.clientWidth || 800, H = container.clientHeight || 600;
+    container.innerHTML = '';
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    cv.style.width = '100%'; cv.style.height = '100%'; cv.style.display = 'block';
+    container.appendChild(cv);
+    const ctx = cv.getContext('2d');
+    const nodes = data.nodes.map(n => ({
+      id: n.id, x: Math.random() * W, y: Math.random() * H,
+      degree: n.degree || 1, community: n.community, category: n.type,
+      baseColor: '#888888', size: Math.max(2, Math.sqrt(n.degree || 1) * 1.2)
+    }));
+    const idmap = {}; nodes.forEach(n => idmap[n.id] = n);
+    const links = [];
+    data.edges.forEach(e => { if (idmap[e.source] && idmap[e.target]) links.push({ source: idmap[e.source], target: idmap[e.target] }); });
+    const transform = { k: 1, x: 0, y: 0 };
+    wgState.canvasNodes = nodes; wgState.canvasLinks = links;
+    wgState.canvasTransform = transform; wgState.canvasCv = cv;
+    function colorNodes() {
+      const mode = document.getElementById('wg-color-mode').value;
+      if (mode === 'community') {
+        const commIds = [...new Set(nodes.map(n => n.community))].filter(c => c >= 0).sort((a, b) => a - b);
+        const palette = d3.quantize(d3.interpolateRainbow, Math.max(commIds.length, 1));
+        const scale = d3.scaleOrdinal().domain(commIds.map(String)).range(palette);
+        nodes.forEach(n => n.baseColor = (n.community >= 0 ? scale(String(n.community)) : '#999999'));
+      } else {
+        const types = [...new Set(nodes.map(n => n.category))].sort();
+        const scale = d3.scaleOrdinal().domain(types).range(d3.schemeCategory10);
+        nodes.forEach(n => n.baseColor = scale(n.category));
+      }
+    }
+    function fitCanvas() {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      nodes.forEach(n => { if (n.x < minX) minX = n.x; if (n.y < minY) minY = n.y; if (n.x > maxX) maxX = n.x; if (n.y > maxY) maxY = n.y; });
+      const k = Math.max(0.05, Math.min(W / ((maxX - minX) || 1), H / ((maxY - minY) || 1)) * 0.9);
+      transform.k = k; transform.x = W / 2 - ((minX + maxX) / 2) * k; transform.y = H / 2 - ((minY + maxY) / 2) * k;
+      draw();
+    }
+    function draw() {
+      ctx.save();
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      ctx.translate(transform.x, transform.y);
+      ctx.scale(transform.k, transform.k);
+      ctx.lineWidth = 0.6 / transform.k;
+      for (const l of links) {
+        if (wgState.focus) {
+          const on = (l.source.id === wgState.focus || l.target.id === wgState.focus);
+          if (!on) continue;
+          ctx.strokeStyle = 'rgba(120,200,255,0.6)';
+        } else { ctx.strokeStyle = 'rgba(160,160,180,0.25)'; }
+        ctx.beginPath(); ctx.moveTo(l.source.x, l.source.y); ctx.lineTo(l.target.x, l.target.y); ctx.stroke();
+      }
+      for (const n of nodes) {
+        if ((n.degree || 0) < (wgState.minDeg || 0)) continue;
+        let col = n.baseColor || '#888';
+        if (wgState.focus) {
+          if (n.id === wgState.focus) col = '#ffffff';
+          else if (wgState.nb && wgState.nb.has(n.id)) col = n.baseColor;
+          else col = 'rgba(120,120,140,0.12)';
+        }
+        ctx.beginPath(); ctx.arc(n.x, n.y, (n.size || 3), 0, 2 * Math.PI); ctx.fillStyle = col; ctx.fill();
+        if (wgState.focus ? (wgState.nb && wgState.nb.has(n.id)) : ((n.degree || 0) > 250)) {
+          ctx.fillStyle = wgState.focus ? '#222' : '#555';
+          ctx.font = (10 / transform.k) + 'px sans-serif';
+          ctx.fillText(n.id, n.x + (n.size || 3) + 2, n.y + 3);
+        }
+      }
+      ctx.restore();
+    }
+    wgState.canvasRedraw = draw; wgState.canvasFit = fitCanvas; wgState.colorNodes = colorNodes;
+    const sim = d3.forceSimulation(nodes)
+      .force('link', d3.forceLink(links).id(d => d.id).distance(30).strength(0.2))
+      .force('charge', d3.forceManyBody().strength(-30).distanceMax(220))
+      .force('center', d3.forceCenter(W / 2, H / 2))
+      .force('collide', d3.forceCollide().radius(d => (d.size || 3) + 2))
+      .on('tick', draw);
+    wgState.renderer && (wgState.renderer = null);
+    wgState.simCanvas = sim;
+    function hitTest(mx, my) {
+      const wx = (mx - transform.x) / transform.k, wy = (my - transform.y) / transform.k;
+      for (let i = nodes.length - 1; i >= 0; i--) { const n = nodes[i]; const r = (n.size || 3) + 3; if ((n.x - wx) ** 2 + (n.y - wy) ** 2 <= r * r) return n; }
+      return null;
+    }
+    let dragNode = null, panning = false, last = { x: 0, y: 0 };
+    cv.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const rect = cv.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      const f = e.deltaY < 0 ? 1.1 : 1 / 1.1;
+      const wx = (mx - transform.x) / transform.k, wy = (my - transform.y) / transform.k;
+      transform.k *= f; transform.x = mx - wx * transform.k; transform.y = my - wy * transform.k;
+      draw();
+    }, { passive: false });
+    cv.addEventListener('mousedown', (e) => {
+      const rect = cv.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      const hit = hitTest(mx, my);
+      if (hit) dragNode = hit; else { panning = true; last = { x: mx, y: my }; }
+    });
+    cv.addEventListener('mousemove', (e) => {
+      const rect = cv.getBoundingClientRect();
+      const mx = e.clientX - rect.left, my = e.clientY - rect.top;
+      if (dragNode) { dragNode.x = (mx - transform.x) / transform.k; dragNode.y = (my - transform.y) / transform.k; sim.alphaTarget(0.3).restart(); draw(); }
+      else if (panning) { transform.x += mx - last.x; transform.y += my - last.y; last = { x: mx, y: my }; draw(); }
+    });
+    cv.addEventListener('mouseup', () => {
+      if (dragNode) { wgFocus(dragNode.id); dragNode = null; }
+      panning = false;
+    });
+    const errEl = document.getElementById('webgl-error'); if (errEl) errEl.style.display = 'none';
+    if (setStatus) setStatus('已加载 ' + nodes.length + ' 节点 / ' + links.length + ' 边（Canvas 2D 降级渲染，因 WebGL 不可用）。力导向进行中，可拖拽/滚轮缩放。');
+    sim.on('end', fitCanvas);
+  } catch (e) {
+    wgShowError('Canvas 降级渲染失败：' + (e && e.message ? e.message : e));
+  }
+}
+
+function wgRecolor(silent) {
+  if (wgState.graph) {
+    const g = wgState.graph;
+    const mode = document.getElementById('wg-color-mode').value;
+    if (mode === 'community') {
+      const commIds = [...new Set(g.nodes().map(id => g.getNodeAttribute(id, 'community')))]
+        .filter(c => c >= 0).sort((a, b) => a - b);
+      const palette = d3.quantize(d3.interpolateRainbow, Math.max(commIds.length, 1));
+      const scale = d3.scaleOrdinal().domain(commIds.map(String)).range(palette);
+      g.forEachNode((id) => {
+        const c = g.getNodeAttribute(id, 'community');
+        g.setNodeAttribute(id, 'baseColor', c >= 0 ? scale(String(c)) : '#999999');
+      });
+    } else {
+      const types = [...new Set(g.nodes().map(id => g.getNodeAttribute(id, 'category')))].sort();
+      const scale = d3.scaleOrdinal().domain(types).range(d3.schemeCategory10);
+      g.forEachNode((id) => g.setNodeAttribute(id, 'baseColor', scale(g.getNodeAttribute(id, 'category'))));
+    }
+    if (wgState.renderer) wgState.renderer.refresh();
+  } else if (wgState.colorNodes) {
+    wgState.colorNodes();
+    if (wgState.canvasRedraw) wgState.canvasRedraw();
+  }
+}
+
+function wgApplyFilter() {
+  wgState.minDeg = parseInt(document.getElementById('wg-min-degree').value) || 0;
+  if (wgState.renderer && wgState.graph) { wgState.renderer.refresh(); return; }
+  if (wgState.canvasRedraw) wgState.canvasRedraw();
+}
+
+function wgFocus(nodeId) {
+  wgState.focus = nodeId;
+  const nb = new Set([nodeId]);
+  if (wgState.graph) {
+    wgState.graph.forEachNeighbor(nodeId, n => nb.add(n));
+  } else if (wgState.canvasLinks) {
+    wgState.canvasLinks.forEach(l => {
+      if (l.source.id === nodeId) nb.add(l.target.id);
+      else if (l.target.id === nodeId) nb.add(l.source.id);
+    });
+  } else { return; }
+  wgState.nb = nb;
+  if (wgState.renderer) wgState.renderer.refresh();
+  if (wgState.canvasRedraw) wgState.canvasRedraw();
+  const deg = wgState.graph ? (wgState.graph.getNodeAttribute(nodeId, 'degree') || 0)
+    : ((wgState.canvasNodes.find(n => n.id === nodeId) || {}).degree || 0);
+  document.getElementById('wg-status').textContent =
+    `聚焦：${nodeId}（度数 ${deg}，邻居 ${nb.size - 1}）`;
+}
+
+function wgClearFocus() {
+  wgState.focus = null;
+  wgState.nb = null;
+  if (wgState.renderer) wgState.renderer.refresh();
+  if (wgState.canvasRedraw) wgState.canvasRedraw();
+}
+
+function wgToggle() {
+  if (!wgState.graph) return;
+  if (wgState.running) { wgStopLayout(); return; }
+  wgState.running = true;
+  document.getElementById('wg-run').textContent = '⏸ 停止布局';
+  const sim = wgState.sim;
+  let ticks = 0; const maxTicks = 300; const perStep = 6;
+  function step() {
+    if (!wgState.running) return;
+    try {
+      for (let i = 0; i < perStep; i++) sim.tick();
+      for (const n of wgState.nodes) {
+        wgState.graph.setNodeAttribute(n.id, 'x', n.x);
+        wgState.graph.setNodeAttribute(n.id, 'y', n.y);
+      }
+      if (wgState.renderer) wgState.renderer.refresh();
+    } catch (err) {
+      // 任意渲染异常都不应让循环静默卡死，且必须复位 running，保证「运行」按钮可再次使用
+      wgStopLayout();
+      try { if (wgState.renderer) wgState.renderer.getCamera().animatedReset(); } catch (e2) {}
+      const st = document.getElementById('wg-status');
+      if (st) st.textContent = '布局中断（渲染异常，已恢复视图并可重试）';
+      return;
+    }
+    ticks += perStep;
+    if (ticks < maxTicks && sim.alpha() > 0.02) {
+      wgState.timer = setTimeout(step, 0);
+    } else {
+      wgStopLayout();
+      wgFit();
+      document.getElementById('wg-status').textContent += ' · 布局完成';
+    }
+  }
+  step();
+}
+
+function wgStopLayout() {
+  wgState.running = false;
+  if (wgState.timer) { clearTimeout(wgState.timer); wgState.timer = null; }
+  const btn = document.getElementById('wg-run'); if (btn) btn.textContent = '▶ 运行布局';
+}
+
+function wgFit() {
+  if (wgState.renderer && wgState.graph) {
+    // sigma 相机坐标系是归一化 [0,1]（图经 createNormalizationFunction 归一化到 [0,1]），
+    // animatedReset 直接回到初始全图视图（等价于 {x:.5,y:.5,ratio:1}），可正确适配全图。
+    wgState.renderer.getCamera().animatedReset();
+  } else if (wgState.canvasFit) {
+    wgState.canvasFit();
+  }
+}
+
+function wgSearch() {
+  const q = (document.getElementById('wg-search').value || '').trim();
+  if (!q) return;
+  if (wgState.graph) {
+    const g = wgState.graph;
+    let id = g.findNode(n => n === q);
+    if (!id) id = g.findNode(n => n.indexOf(q) >= 0);
+    if (!id) { document.getElementById('wg-status').textContent = `未找到「${q}」`; return; }
+    // 节点原始坐标（graph 空间）必须经归一化才对应相机 [0,1] 坐标系，否则会偏到屏幕外
+    const pos = wgState.renderer.normalizationFunction(g.getNodeAttributes(id));
+    wgState.renderer.getCamera().animate({ x: pos.x, y: pos.y, ratio: 0.2 }, { duration: 600 });
+    wgFocus(id);
+  } else if (wgState.canvasNodes) {
+    let node = wgState.canvasNodes.find(n => n.id === q);
+    if (!node) node = wgState.canvasNodes.find(n => n.id.indexOf(q) >= 0);
+    if (!node) { document.getElementById('wg-status').textContent = `未找到「${q}」`; return; }
+    wgFocus(node.id);
+    const cv = wgState.canvasCv, t = wgState.canvasTransform;
+    t.k = 0.5; t.x = cv.width / 2 - node.x * t.k; t.y = cv.height / 2 - node.y * t.k;
+    if (wgState.canvasRedraw) wgState.canvasRedraw();
+  }
+}
 
 // Init
 loadEntities(1);

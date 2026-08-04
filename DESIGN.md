@@ -111,7 +111,7 @@ knowledge-graph-builder/
 │   ├── run_extraction.py        # 主流程入口 (支持增量 + 双向同步)
 │   ├── run_inference.py         # 独立推理脚本
 │   ├── sync_wiki_to_graph.py    # [NEW] Wiki 同步脚本 (独立运行)
-│   ├── serve_webui.py           # [NEW] Web UI 服务器 (Flask + D3.js)
+│   ├── serve_webui.py           # Web UI 服务器 (Flask + D3.js 抽样视图 + sigma.js/WebGL 全量视图 + Canvas 2D 降级)
 │   ├── visualize.sh             # 可视化启动脚本
 │   └── sync_feishu.py           # 飞书知识库同步插件
 │
@@ -354,9 +354,34 @@ python scripts/run_rag_search.py --rebuild
 | **LLM** | gemma-4-e4b-it (via LMStudio) | 本地部署，OpenAI 兼容 API |
 | **图处理** | NetworkX 3.0+ | 轻量级 Python 图库 |
 | **文本处理** | PyYAML, python-Levenshtein | 配置解析与字符串相似度 |
-| **可视化** | Gephi, yEd, Obsidian | 图谱与知识库浏览 |
+| **可视化** | Gephi, yEd, Obsidian；Web UI (D3.js 抽样视图 + sigma.js v2/WebGL 全量视图 + Canvas 2D 降级) | 图谱与知识库浏览 |
 | **增量追踪** | SHA256 快照 | 文件级变更检测 |
 | **双向同步** | Markdown 解析 + 图变更应用 | Wiki ↔ Graph 双向更新 |
+
+### 2.13 Web UI 可视化架构 (v1.13.0)
+
+Web UI 内置**两条独立的可视化渲染路径**，分别服务于「快速抽样浏览」与「全量图谱审视」两个不同的使用场景：
+
+#### 2.13.1 两条渲染路径
+
+| 标签页 | 渲染技术 | 数据来源 | 规模 | 适用场景 |
+|--------|---------|---------|------|---------|
+| **🔗 图谱（D3 抽样视图）** | D3.js v7 (SVG) | `/api/graph-data`（默认抽样度数最高 500 节点） | ≤ 数千节点 | 交互探索、详情联动、社区/类型着色、多布局切换 |
+| **🌐 WebGL 全量图谱** | sigma.js v2 + graphology (WebGL) | `/api/graph-full`（全量，无抽样） | 全部 ~11,672 节点 / 16,265 边 | 一眼纵览整张知识图谱 |
+
+**降级策略**：当运行环境不支持 WebGL（远程桌面、虚拟机、集显等）时，WebGL 全量视图自动切换为 **Canvas 2D 渲染**（同样基于 D3 力导布局自绘，支持缩放/拖拽/聚焦/过滤/查找），保证任意环境都能查看全量图谱，不会黑屏。
+
+#### 2.13.2 后端接口扩展
+
+- **`/api/graph-full`**：返回完整图谱（节点含 `community` / `degree` / `type` 实体类别，边含 `confidence`），**不做抽样**，供 WebGL 全量视图使用。
+- **`/api/ego/<path:name>?hops=N`**：以指定实体为起点做 BFS 邻域检索，返回其 N 跳子图，供「局部聚焦 / 高亮邻域」使用。
+- **`community_map`**：后端预计算的社区划分（Louvain/模块度），随页面下发，前端据此着色。
+
+#### 2.13.3 关键设计约束（来自实测踩坑）
+
+1. **sigma 节点 `type` 是保留字**：sigma v2 用节点属性 `type` 表示**渲染程序名**（如 `circle` / `image`）。绝不能把业务实体类别（PRODUCT/ORG/…）写入 `type`，否则初始化会抛 `could not find a suitable program for node type "PRODUCT"!`。实体类别须另存字段（本项目用 `category`），渲染程序统一显式设为 `type: 'circle'`。着色一律走 `nodeReducer` / `edgeReducer`（从 `baseColor` 取色），直接改写 `color` 属性会被 sigma 忽略。
+2. **相机坐标系是归一化 [0,1]**：图在初始化时被 `createNormalizationFunction` 归一化到 [0,1]，因此「定位到节点」必须用 `renderer.normalizationFunction(node)` 把节点原始坐标映射到 [0,1] 再传给 `camera.animate(...)`；「适配全图」直接 `camera.animatedReset()`（= `{x:.5,y:.5,ratio:1}`）。直接传原始坐标（±1000）会偏出屏幕。
+3. **布局动画与拖拽互斥**：力导布局每帧覆盖节点 `x/y`，与 sigma 默认开启的节点拖拽（`enableDragNodes`）互斥，会造成渲染状态崩溃且不可恢复。布局期间关闭 `enableDragNodes`；布局循环 `step()` 包 `try/catch`，异常时优雅停止并复位状态；离开标签页触发 `wgLeave()` 销毁渲染器并复位，切回自动重建；另提供「重载」按钮作手动恢复入口。
 
 ---
 
@@ -650,11 +675,11 @@ python -m pytest tests/ -v
 
 - [ ] **异步批量**：使用 LLM batch API 并行生成 Wiki 页面
 - [x] **RAG 混合层**：对超出 context window 的文档引入向量检索作为补充（TF-IDF / API Embedding 双后端）
-- [x] **Web UI**：`scripts/serve_webui.py` — Flask + D3.js 轻量级界面，支持浏览、搜索、编辑、图可视化、双向同步
+- [x] **Web UI**：`scripts/serve_webui.py` — Flask + D3.js 轻量级界面，支持浏览、搜索、编辑、图可视化、双向同步；新增 **WebGL 全量图谱视图**（sigma.js v2 + graphology，渲染全部约 11,672 节点 / 16,265 边）、社区/类型双模式着色、局部聚焦（ego 网络）、多布局切换，并在无 WebGL 环境下自动降级 Canvas 2D
 - [x] **多模态增强**：集成视觉模型解析图片中的图表与手写笔记（`src/chunker.py` 图片分块 + `src/extractor.py` 视觉 LLM 调用）
 - [ ] **自然语言 Wiki 编辑**：支持用户在 Wiki 中用自然语言描述变更，自动解析为图谱操作
 
 ---
 
-*文档版本: v1.10.0*
-*最后更新: 2026-07-10*
+*文档版本: v1.13.0*
+*最后更新: 2026-08-04*
