@@ -383,6 +383,27 @@ Web UI 内置**两条独立的可视化渲染路径**，分别服务于「快速
 2. **相机坐标系是归一化 [0,1]**：图在初始化时被 `createNormalizationFunction` 归一化到 [0,1]，因此「定位到节点」必须用 `renderer.normalizationFunction(node)` 把节点原始坐标映射到 [0,1] 再传给 `camera.animate(...)`；「适配全图」直接 `camera.animatedReset()`（= `{x:.5,y:.5,ratio:1}`）。直接传原始坐标（±1000）会偏出屏幕。
 3. **布局动画与拖拽互斥**：力导布局每帧覆盖节点 `x/y`，与 sigma 默认开启的节点拖拽（`enableDragNodes`）互斥，会造成渲染状态崩溃且不可恢复。布局期间关闭 `enableDragNodes`；布局循环 `step()` 包 `try/catch`，异常时优雅停止并复位状态；离开标签页触发 `wgLeave()` 销毁渲染器并复位，切回自动重建；另提供「重载」按钮作手动恢复入口。
 
+### 2.14 WebGL 多布局 / 过渡动画 / 标签可读性 (v1.14.0)
+
+#### 2.14.1 标签可读性（三个独立缺陷，同一诉求：白字在深色主题上必须清晰）
+
+1. **选中节点标签不可见**：`nodeReducer` 把焦点节点染成纯白 `#ffffff`，与标签颜色（`labelColor: '#ffffff'`）同色，白字落在白色节点圆上完全消失。→ 焦点节点改用深蓝 `#4169a1`（白字对比度约 4.2:1，且与黑底 `#0b1021` 区分明显）；Canvas 2D 降级路径同步处理并给焦点节点加白色描边圈。
+2. **普通节点标签不可见**：sigma 默认 `labelRenderer` 是无阴影纯白文字，白字落在浅色类型节点（`d3.schemeCategory10` 的黄/淡绿等）上不可读。→ 自定义 `labelRenderer`：白字 + 黑色阴影（`shadowBlur: 8`），与 sigma 自带 hover 标签风格一致。
+3. **hover 飞行标签不可见**：sigma 内置 `hoverRenderer` 先填充**纯白圆角气泡**再画同样白色的文字（白字白底）。→ 自定义 `hoverRenderer`：透明背景 + 白字黑阴影，与普通标签视觉统一。
+
+#### 2.14.2 多布局与平滑过渡动画
+
+- **布局下拉框**（WebGL 控制栏）：力导向 / 圆形 / **同心圆** / 径向(中心/hub) / 网格 / 层级树 / **随机**。几何布局复用 P2 图谱页的 `applyLayout()` + `_compute*` 系列（`_computeConcentric` 按度数降序分圈层、圈数随 `∛N` 自适应；`_computeRandom` 随机打散）。
+- **过渡动画 `wgRunAnim()`**：vendor sigma 未向页面暴露 `animateNodes`，自行实现等价效果——`requestAnimationFrame` 逐帧在起始/目标坐标间插值（easeInOutCubic，约 1.2s），WebGL 路径每帧写回 graphology `x/y` 并 `renderer.refresh()`，Canvas 降级路径直接改节点坐标 + 重绘；动画中切换布局自然接续（起始坐标取 graph 当前值），可随时取消；结束后同步 d3 模拟节点状态并解除 `fx/fy` 固定。
+- **Gephi 式微调**：「扩张 / 收缩」走 `camera.animatedZoom`（关键：sigma 按节点 min/max 自动归一化，**整体缩放节点坐标会被归一化抵消**，必须用相机缩放；Canvas 降级路径以视口中心为锚缩放 `transform.k`）；「旋转」绕当前节点集 bbox 中心旋转坐标（归一化不抵消旋转），复用 `wgRunAnim` 做 400ms 平滑动画。
+
+#### 2.14.3 Windows 编码兼容性（UTF-8 显式化）
+
+Windows 上 `open()` 默认用 locale 编码（cp936/GBK），而项目全链路统一 UTF-8 读写，导致含中文的文件在读取时 `UnicodeDecodeError`：
+
+- `tests/test_infra.py`：写 Wiki 测试页未指定编码（GBK 字节 vs UTF-8 读取）→ 显式 `encoding="utf-8"`。
+- `scripts/serve_webui.py` / `scripts/sync_wiki_to_graph.py` / `scripts/run_rag_search.py`：读图谱 JSON / YAML 未指定编码，Windows 上必现崩溃（同步脚本直接退出）或静默空图（Web UI try/except 吞掉异常）→ 全部显式 `encoding="utf-8"`。
+
 ---
 
 ## 三、使用方法
@@ -681,5 +702,5 @@ python -m pytest tests/ -v
 
 ---
 
-*文档版本: v1.13.0*
-*最后更新: 2026-08-04*
+*文档版本: v1.14.0*
+*最后更新: 2026-08-05*

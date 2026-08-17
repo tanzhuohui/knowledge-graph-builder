@@ -17,7 +17,7 @@ from src.inferencer import GraphInferencer
 def load_llm_config():
     import yaml
     path = os.path.join(BASE_DIR, "config", "llm_config.yaml")
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
 

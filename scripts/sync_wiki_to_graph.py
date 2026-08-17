@@ -35,7 +35,7 @@ def load_graph():
                         attrs["types"] = set(t.split(", "))
             elif fmt == "json":
                 import networkx as nx
-                builder.graph = nx.node_link_graph(json.load(open(filepath)), directed=True)
+                builder.graph = nx.node_link_graph(json.load(open(filepath, encoding="utf-8")), directed=True)
             elif fmt == "gexf":
                 import networkx as nx
                 builder.graph = nx.read_gexf(filepath)

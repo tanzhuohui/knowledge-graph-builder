@@ -37,7 +37,7 @@ def load_graph():
 
     if os.path.exists(js):
         try:
-            return nx.node_link_graph(json.load(open(js)), directed=True)
+            return nx.node_link_graph(json.load(open(js, encoding="utf-8")), directed=True)
         except Exception as e:
             print(f"Read json failed: {e}")
 
@@ -590,6 +590,20 @@ body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-
         <div id="webgl-controls" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 12px;background:#fff;border-bottom:1px solid #ddd;font-size:12px">
           <button class="edit-btn" id="wg-run" onclick="wgToggle()">▶ 运行布局</button>
           <button class="edit-btn" onclick="wgFit()">适配视图</button>
+          <label>布局
+            <select id="wg-layout" onchange="wgApplyLayout()">
+              <option value="force" selected>力导向</option>
+              <option value="circle">圆形</option>
+              <option value="concentric">同心圆</option>
+              <option value="radial">径向(中心/hub)</option>
+              <option value="grid">网格</option>
+              <option value="tree">层级树</option>
+              <option value="random">随机</option>
+            </select>
+          </label>
+          <button class="edit-btn" title="整体扩张（视图放大）" onclick="wgZoom(1.2)">扩张</button>
+          <button class="edit-btn" title="整体收缩（视图缩小）" onclick="wgZoom(1/1.2)">收缩</button>
+          <button class="edit-btn" title="绕中心旋转 15°" onclick="wgRotate(15)">旋转</button>
           <label>着色
             <select id="wg-color-mode" onchange="wgRecolor(false)">
               <option value="community">按社区</option>
@@ -1008,10 +1022,34 @@ function _computeTree(nodes, edges, rootId, w, h) {
   nodes.forEach(n => { if (pos[n.id] === undefined) { pos[n.id] = { x: 30 + (k % Math.max(Math.floor(w/30), 1))*30, y: h - 20 }; k++; } });
   return pos;
 }
+// Gephi Concentric：按度数降序分圈层，度数越高越靠中心（hub 结构直观）
+function _computeConcentric(nodes, w, h) {
+  const N = nodes.length || 1;
+  const rings = Math.min(10, Math.max(2, Math.round(Math.cbrt(N))));
+  const per = Math.ceil(N / rings);
+  const sorted = nodes.slice().sort((a, b) => (b.degree || 0) - (a.degree || 0));
+  const cx = w / 2, cy = h / 2, maxR = Math.min(w, h) / 2 * 0.85;
+  const pos = {};
+  sorted.forEach((n, i) => {
+    const ring = Math.min(rings - 1, Math.floor(i / per));
+    const r = ((ring + 0.5) / rings) * maxR; // 中心圈也保留半径，避免重叠
+    const a = (2 * Math.PI * (i % per) / per) + (ring % 2) * (Math.PI / per); // 相邻圈错开角度
+    pos[n.id] = { x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) };
+  });
+  return pos;
+}
+// Gephi Random：随机打散，适合重置视角
+function _computeRandom(nodes, w, h) {
+  const m = 60, pos = {};
+  nodes.forEach(n => { pos[n.id] = { x: m + Math.random() * (w - 2 * m), y: m + Math.random() * (h - 2 * m) }; });
+  return pos;
+}
 function applyLayout(layout, nodes, edges, w, h, opts) {
   let pos = null;
   if (layout === 'circle') pos = _computeCircle(nodes, w, h);
   else if (layout === 'grid') pos = _computeGrid(nodes, w, h);
+  else if (layout === 'concentric') pos = _computeConcentric(nodes, w, h);
+  else if (layout === 'random') pos = _computeRandom(nodes, w, h);
   else if (layout === 'radial') { const root = _pickRoot(nodes, opts); pos = _computeRadial(nodes, edges, root, w, h); }
   else if (layout === 'tree') { const root = _pickRoot(nodes, opts); pos = _computeTree(nodes, edges, root, w, h); }
   if (!pos) return false;
@@ -1318,7 +1356,7 @@ function escapeHtml(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&l
 function escapeStr(s) { return String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'"); }
 
 // ---- P3: WebGL 全量渲染（sigma.js + graphology + d3-force 布局）----
-let wgState = { inited:false, renderer:null, graph:null, sim:null, nodes:null, running:false, timer:null, focus:null, minDeg:0, nb:null };
+let wgState = { inited:false, renderer:null, graph:null, sim:null, nodes:null, running:false, timer:null, focus:null, minDeg:0, nb:null, layoutAnim:null, simCanvas:null };
 
 function wgShowError(msg) {
   const e = document.getElementById('webgl-error');
@@ -1392,6 +1430,30 @@ function buildWebGL(data, setStatus) {
           defaultEdgeColor: 'rgba(160,160,180,0.25)',
           labelColor: '#ffffff',
           labelRenderedSizeThreshold: 6,
+          // 自定义标签渲染：白色文字 + 黑色阴影。
+          // sigma 默认 labelRenderer 是无阴影纯色文字，白字落在浅色类型节点（黄/淡绿等）上会不可见；
+          // 阴影方案与其 hover 标签（hoverRenderer）风格一致，保证任意底色下清晰可读。
+          labelRenderer: (ctx, data, settings) => {
+            if (!data.label) return;
+            const size = settings.labelSize, font = settings.labelFont, weight = settings.labelWeight;
+            ctx.font = `${weight} ${size}px ${font}`;
+            ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0; ctx.shadowBlur = 8; ctx.shadowColor = '#000';
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(data.label, data.x + data.size + 3, data.y + size / 3);
+            ctx.shadowBlur = 0;
+          },
+          // 自定义 hover 飞行标签：透明背景 + 白字黑阴影。
+          // sigma 内置 hoverRenderer 会先填充一个纯白 (#FFF) 圆角气泡再画同样白色的文字，
+          // 导致"白字在白气泡上"完全不可见；这里改为与普通标签一致的白字+黑阴影，任意底色下清晰。
+          hoverRenderer: (ctx, data, settings) => {
+            if (!data.label) return;
+            const size = settings.labelSize, font = settings.labelFont, weight = settings.labelWeight;
+            ctx.font = `${weight} ${size}px ${font}`;
+            ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0; ctx.shadowBlur = 8; ctx.shadowColor = '#000';
+            ctx.fillStyle = '#ffffff';
+            ctx.fillText(data.label, data.x + data.size + 3, data.y + size / 3);
+            ctx.shadowBlur = 0;
+          },
           zIndex: true,
           allowInvalidContainer: true,
           enableDragNodes: false,
@@ -1400,7 +1462,9 @@ function buildWebGL(data, setStatus) {
             if ((data.degree || 0) < (wgState.minDeg || 0)) { res.hidden = true; return res; }
             const base = data.baseColor || '#888888';
             if (wgState.focus) {
-              if (node === wgState.focus) res.color = '#ffffff';
+              // 焦点节点用深蓝而非纯白：白色标签（labelColor:'#ffffff'）在其上清晰可读，
+              // 且与黑色背景 (#0b1021) 区分明显；纯白会与白色标签同色导致标签不可见。
+              if (node === wgState.focus) res.color = '#4169a1';
               else if (wgState.nb && wgState.nb.has(node)) res.color = base;
               else res.color = 'rgba(120,120,140,0.12)';
             } else { res.color = base; }
@@ -1508,15 +1572,23 @@ function buildCanvas(data, setStatus) {
         if ((n.degree || 0) < (wgState.minDeg || 0)) continue;
         let col = n.baseColor || '#888';
         if (wgState.focus) {
-          if (n.id === wgState.focus) col = '#ffffff';
+          if (n.id === wgState.focus) col = '#4169a1';
           else if (wgState.nb && wgState.nb.has(n.id)) col = n.baseColor;
           else col = 'rgba(120,120,140,0.12)';
         }
         ctx.beginPath(); ctx.arc(n.x, n.y, (n.size || 3), 0, 2 * Math.PI); ctx.fillStyle = col; ctx.fill();
+        // 焦点节点加白色描边圈：黑底上醒目；深蓝底保证白色标签可读
+        if (wgState.focus && n.id === wgState.focus) {
+          ctx.beginPath(); ctx.arc(n.x, n.y, (n.size || 3) + 3, 0, 2 * Math.PI);
+          ctx.strokeStyle = 'rgba(255,255,255,0.85)'; ctx.lineWidth = 1.2 / transform.k; ctx.stroke();
+        }
         if (wgState.focus ? (wgState.nb && wgState.nb.has(n.id)) : ((n.degree || 0) > 250)) {
-          ctx.fillStyle = wgState.focus ? '#222' : '#555';
           ctx.font = (10 / transform.k) + 'px sans-serif';
+          // 白字 + 黑色阴影：在浅色节点 / 黑色背景上都清晰
+          ctx.shadowOffsetX = 0; ctx.shadowOffsetY = 0; ctx.shadowBlur = 4; ctx.shadowColor = 'rgba(0,0,0,0.9)';
+          ctx.fillStyle = '#fff';
           ctx.fillText(n.id, n.x + (n.size || 3) + 2, n.y + 3);
+          ctx.shadowBlur = 0;
         }
       }
       ctx.restore();
@@ -1627,8 +1699,155 @@ function wgClearFocus() {
   if (wgState.canvasRedraw) wgState.canvasRedraw();
 }
 
+// Gephi 微调操作：扩张/收缩 = 视图缩放（sigma 按 min/max 归一化坐标，整体缩放坐标会被抵消，须走相机）；
+// 旋转 = 节点坐标绕当前 bbox 中心旋转（归一化不抵消旋转），带平滑动画。
+function wgZoom(factor) {
+  if (wgState.renderer) {
+    wgState.renderer.getCamera().animatedZoom({ factor }, { duration: 300 });
+  } else if (wgState.canvasCv && wgState.canvasTransform) {
+    // 降级路径：以视口中心为锚缩放 transform.k
+    const cv = wgState.canvasCv, t = wgState.canvasTransform;
+    const mx = cv.width / 2, my = cv.height / 2;
+    const wx = (mx - t.x) / t.k, wy = (my - t.y) / t.k;
+    t.k *= factor; t.x = mx - wx * t.k; t.y = my - wy * t.k;
+    if (wgState.canvasRedraw) wgState.canvasRedraw();
+  }
+}
+
+function wgRotate(deg) {
+  const th = (deg || 15) * Math.PI / 180, cos = Math.cos(th), sin = Math.sin(th);
+  const st = document.getElementById('wg-status');
+  if (wgState.graph && wgState.renderer) {
+    const g = wgState.graph; const ids = g.nodes();
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    ids.forEach(id => { const a = g.getNodeAttributes(id);
+      if (a.x < minX) minX = a.x; if (a.x > maxX) maxX = a.x;
+      if (a.y < minY) minY = a.y; if (a.y > maxY) maxY = a.y; });
+    if (!isFinite(minX)) return;
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+    const startMap = {}, positions = {};
+    ids.forEach(id => {
+      const a = g.getNodeAttributes(id);
+      startMap[id] = { x: a.x, y: a.y };
+      const dx = a.x - cx, dy = a.y - cy;
+      positions[id] = { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos };
+    });
+    wgRunAnim(startMap, positions, 400,
+      (id, x, y) => { g.setNodeAttribute(id, 'x', x); g.setNodeAttribute(id, 'y', y); },
+      () => wgState.renderer.refresh(),
+      () => {
+        if (wgState.sim && wgState.nodes) wgState.nodes.forEach(n => { const p = positions[n.id]; if (p) { n.x = p.x; n.y = p.y; } });
+        if (st) st.textContent = '已旋转 ' + deg + '°。';
+      }
+    );
+  } else if (wgState.canvasNodes) {
+    const nodes = wgState.canvasNodes;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    nodes.forEach(n => {
+      if (n.x < minX) minX = n.x; if (n.x > maxX) maxX = n.x;
+      if (n.y < minY) minY = n.y; if (n.y > maxY) maxY = n.y; });
+    if (!isFinite(minX)) return;
+    const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+    const byId = {}; nodes.forEach(n => byId[n.id] = n);
+    const startMap = {}, positions = {};
+    nodes.forEach(n => {
+      startMap[n.id] = { x: n.x, y: n.y };
+      const dx = n.x - cx, dy = n.y - cy;
+      positions[n.id] = { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos };
+    });
+    wgRunAnim(startMap, positions, 400,
+      (id, x, y) => { const n = byId[id]; if (n) { n.x = x; n.y = y; } },
+      () => { if (wgState.canvasRedraw) wgState.canvasRedraw(); },
+      () => { if (st) st.textContent = '已旋转 ' + deg + '°。'; }
+    );
+  }
+}
+
+// 几何布局平滑过渡动画：rAF 逐帧在起始/目标坐标间插值（easeInOutCubic，约 1.2s）。
+// vendor sigma 未暴露 animateNodes，这里自行实现等价效果，两条渲染路径共用。
+function wgRunAnim(startMap, positions, duration, applyFn, onFrame, done) {
+  if (wgState.layoutAnim) { cancelAnimationFrame(wgState.layoutAnim); wgState.layoutAnim = null; }
+  const t0 = performance.now(), dur = duration || 1200;
+  function ease(t) { return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2; }
+  function frame(now) {
+    const t = Math.min(1, (now - t0) / dur), e = ease(t);
+    for (const id in positions) {
+      const p = positions[id], st = startMap[id];
+      applyFn(id, st.x + (p.x - st.x) * e, st.y + (p.y - st.y) * e);
+    }
+    if (onFrame) onFrame();
+    if (t < 1) { wgState.layoutAnim = requestAnimationFrame(frame); }
+    else { wgState.layoutAnim = null; if (done) done(); }
+  }
+  wgState.layoutAnim = requestAnimationFrame(frame);
+}
+
+function wgApplyLayout() {
+  const layout = document.getElementById('wg-layout').value;
+  const st = document.getElementById('wg-status');
+  const sel = document.getElementById('wg-layout').selectedOptions[0];
+  const label = sel ? sel.text : layout;
+  if (layout === 'force') {
+    // 力导向：取消几何布局动画与固定位置，交由「运行布局」模拟
+    if (wgState.layoutAnim) { cancelAnimationFrame(wgState.layoutAnim); wgState.layoutAnim = null; }
+    if (wgState.nodes) wgState.nodes.forEach(n => { n.fx = null; n.fy = null; });
+    if (wgState.canvasNodes) wgState.canvasNodes.forEach(n => { n.fx = null; n.fy = null; });
+    if (wgState.running) wgStopLayout();
+    if (st) st.textContent = '力导向布局：点击「▶ 运行布局」开始模拟。';
+    return;
+  }
+  if (wgState.graph && wgState.renderer) {
+    const g = wgState.graph;
+    const ids = g.nodes();
+    const nodes = ids.map(id => ({ id, degree: g.getNodeAttribute(id, 'degree') || 0 }));
+    const edges = g.edges().map(e => { const ext = g.extremities(e); return { source: ext[0], target: ext[1] }; });
+    const container = document.getElementById('webgl-canvas');
+    const w = container.clientWidth || 1200, h = container.clientHeight || 800;
+    // 起始坐标取 graph 当前值（动画中切换布局可自然接续）
+    const startMap = {}; ids.forEach(id => { const a = g.getNodeAttributes(id); startMap[id] = { x: a.x || 0, y: a.y || 0 }; });
+    if (!applyLayout(layout, nodes, edges, w, h, {})) return;
+    const positions = {}; nodes.forEach(n => positions[n.id] = { x: n.x, y: n.y });
+    if (wgState.running) wgStopLayout();
+    if (st) st.textContent = '正在应用「' + label + '」布局…';
+    wgRunAnim(startMap, positions, 1200,
+      (id, x, y) => { g.setNodeAttribute(id, 'x', x); g.setNodeAttribute(id, 'y', y); },
+      () => wgState.renderer.refresh(),
+      () => {
+        // 同步 d3 模拟节点状态并解除固定，保证「运行布局」从新位置自由模拟
+        if (wgState.sim && wgState.nodes) {
+          wgState.nodes.forEach(n => { const p = positions[n.id]; if (p) { n.x = p.x; n.y = p.y; n.fx = null; n.fy = null; } });
+        }
+        wgFit();
+        if (st) st.textContent = '已应用「' + label + '」布局。';
+      }
+    );
+  } else if (wgState.canvasNodes) {
+    const nodes = wgState.canvasNodes;
+    const edges = (wgState.canvasLinks || []).map(l => ({ source: l.source.id, target: l.target.id }));
+    const cv = wgState.canvasCv;
+    const w = cv.width || 1200, h = cv.height || 800;
+    if (wgState.simCanvas) wgState.simCanvas.stop(); // 动画期间暂停力导向，避免坐标被模拟覆盖
+    const startMap = {}; nodes.forEach(n => startMap[n.id] = { x: n.x, y: n.y });
+    if (!applyLayout(layout, nodes, edges, w, h, {})) return;
+    const positions = {}; nodes.forEach(n => positions[n.id] = { x: n.x, y: n.y });
+    const byId = {}; nodes.forEach(n => byId[n.id] = n);
+    if (st) st.textContent = '正在应用「' + label + '」布局…';
+    wgRunAnim(startMap, positions, 1200,
+      (id, x, y) => { const n = byId[id]; if (n) { n.x = x; n.y = y; } },
+      () => { if (wgState.canvasRedraw) wgState.canvasRedraw(); },
+      () => {
+        nodes.forEach(n => { n.fx = null; n.fy = null; });
+        if (wgState.canvasFit) wgState.canvasFit();
+        if (st) st.textContent = '已应用「' + label + '」布局。';
+      }
+    );
+  } else { return; }
+}
+
 function wgToggle() {
   if (!wgState.graph) return;
+  // 用户主动启动力导向时，取消进行中的几何布局动画，避免 rAF 继续改写坐标
+  if (wgState.layoutAnim) { cancelAnimationFrame(wgState.layoutAnim); wgState.layoutAnim = null; }
   if (wgState.running) { wgStopLayout(); return; }
   wgState.running = true;
   document.getElementById('wg-run').textContent = '⏸ 停止布局';

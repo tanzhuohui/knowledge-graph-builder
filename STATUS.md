@@ -1,7 +1,7 @@
 # Knowledge Graph Builder - 开发进度记录
 
-> 最后更新: 2026-08-04
-> 当前版本: v1.13.0
+> 最后更新: 2026-08-05
+> 当前版本: v1.14.0
 
 ---
 
@@ -112,6 +112,17 @@ Web UI 的图谱可视化能力全面升级，从「D3 抽样视图」扩展到�
 - [x] **布局中按鼠标整页消失且不可恢复修复** (`scripts/serve_webui.py`): sigma 默认开启节点拖拽（`enableDragNodes`），与力导循环每帧覆盖 `x/y` 互斥，把渲染状态搞崩；且 `step()` 无异常保护、`wgInit` 有 `inited` 守卫（切 tab 不重初始化）。已关闭布局期间 `enableDragNodes`、为 `step()` 包 `try/catch`、`wgLeave()` 销毁渲染器并复位状态（切回自动重建）、新增「重载」按钮作手动恢复入口。
 - [x] **验证**: `py_compile` 通过；抽取内联 JS 语法校验（`new Function`）通过；起服务实测 `/api/graph-full` 返回 200（11,672 节点 / 16,265 边）、页面含 `normalizationFunction`/`animatedReset`/`enableDragNodes`/`wgReload`/`wgLeave` 等新逻辑。相机数学经 sigma 源码确认（`u(t)={.5+(t.x-l)/h, .5+(t.y-c)/h}`）。像素级 WebGL 效果由用户在本地 5060 独显 + Chrome/Edge 硬件加速环境确认通过。
 
+### 1.17 WebGL 多布局 / 过渡动画 / 标签可读性 / 编码兼容 (v1.14.0)
+
+- [x] **选中节点标签不可见修复** (`scripts/serve_webui.py`): `nodeReducer` 把焦点节点染纯白 `#ffffff`，与白色标签同色，白字落在白圆上看不见。改为深蓝 `#4169a1`（白字对比度约 4.2:1）；Canvas 2D 降级路径同步改色并给焦点节点加白色描边圈。
+- [x] **普通节点标签不可见修复** (`scripts/serve_webui.py`): sigma 默认 `labelRenderer` 为无阴影纯白文字，白字落在浅色类型节点（`d3.schemeCategory10` 黄/淡绿等）上不可读。自定义 `labelRenderer`：白字 + 黑色阴影（`shadowBlur: 8`），与 hover 标签风格一致。
+- [x] **hover 飞行标签不可见修复** (`scripts/serve_webui.py`): sigma 内置 `hoverRenderer` 填充纯白圆角气泡 + 白色文字（白字白底）。自定义 `hoverRenderer`：透明背景 + 白字黑阴影。
+- [x] **WebGL 多布局** (`scripts/serve_webui.py`): WebGL 控制栏新增「布局」下拉框（力导向 / 圆形 / 同心圆 / 径向 / 网格 / 层级树 / 随机），几何布局复用 P2 图谱页 `applyLayout()`；新增 `_computeConcentric()`（按度数分圈层，圈数 ∛N 自适应）、`_computeRandom()`。
+- [x] **布局平滑过渡动画** (`scripts/serve_webui.py`): vendor sigma 未暴露 `animateNodes`，自行实现 `wgRunAnim()`（rAF + easeInOutCubic，约 1.2s）；WebGL 路径写回 graphology 并 refresh，Canvas 降级路径直接改坐标重绘；动画中切换可接续、可取消；结束后同步 d3 模拟状态并解除 `fx/fy`。
+- [x] **Gephi 式微调** (`scripts/serve_webui.py`): 「扩张 / 收缩」走 `camera.animatedZoom`（sigma 按 min/max 归一化坐标，整体缩放坐标会被抵消，须用相机；降级路径以视口中心为锚缩放 `transform.k`）；「旋转」绕 bbox 中心旋转坐标（400ms 动画）。
+- [x] **Windows 编码兼容修复**: 项目全链路统一 UTF-8，但 4 处 `open()` 未指定编码，Windows（locale=cp936）下含中文文件读取必现 `UnicodeDecodeError`——`tests/test_infra.py` 写 Wiki 测试页（UTF-8 读取 GBK 字节）、`scripts/serve_webui.py` / `scripts/sync_wiki_to_graph.py`（读图谱 JSON，同步脚本直接崩溃、Web UI 静默空图）、`scripts/run_rag_search.py`（读 llm_config.yaml）。全部显式 `encoding="utf-8"`。
+- [x] **验证**: `py_compile` 通过；起服务实测首页 200 且含 `labelRenderer`/`hoverRenderer`/`wgRunAnim`/`wgZoom`/`wgRotate`/`#wg-layout` 等新逻辑；`json.load(open(..., encoding='utf-8'))` 成功加载图谱（11,672 节点 / 16,265 边）；`pytest` 121 passed, 1 skipped。
+
 ### 1.4 插件与扩展
 - [x] **飞书同步**: 自动拉取飞书知识库并转 Markdown (`scripts/sync_feishu.py`)
 - [x] **独立推理**: 支持对已有图谱运行分析脚本 (`scripts/run_inference.py`)
@@ -153,6 +164,9 @@ Web UI 的图谱可视化能力全面升级，从「D3 抽样视图」扩展到�
 | **RAG 索引静默回退 TF-IDF** | v1.12.0 修复 | `vector_store.build_index` 在 API embedding 异常时静默落到 TF-IDF 并照常落盘，造成"伪 API 索引"。改为批次/整体重试 + 醒目告警 + `backend` 字段持久化。 |
 | **DashScope embedding 每批上限** | v1.12.0 修复 | DashScope `/embeddings` 单次请求硬限约 10 条，原分批 128 → 整批 400 → 回退 TF-IDF。降为 8 条/批 + 空文本无害化。 |
 | **RAG 查询 0 结果** | v1.12.0 修复 | `run_rag_search.py` 查询路径 `VectorStore.load()` 未传 config → `use_api=False` → 全零查询向量 → `(no results)`。load 时传入 config + `backend=="api"` 优先判定。 |
+| **Windows 读取图谱 JSON 崩溃/空图** | v1.14.0 修复 | 3 处 `open()` 未指定编码，Windows（GBK locale）读 UTF-8 图谱 JSON 抛 `UnicodeDecodeError`（`sync_wiki_to_graph.py` 直接退出；`serve_webui.py` 静默空图；`run_rag_search.py` 读 YAML）。全部显式 `encoding="utf-8"`。 |
+| **测试编码不匹配** | v1.14.0 修复 | `tests/test_infra.py` 写 Wiki 测试页未指定编码（Windows 下 GBK 字节 vs UTF-8 读取）→ `UnicodeDecodeError`。写入显式 `encoding="utf-8"`。 |
+| **选中/普通/hover 节点标签看不见** | v1.14.0 修复 | 焦点节点纯白与白标签同色、sigma 默认 labelRenderer/hoverRenderer 白字无对比。改为焦点节点深蓝 + 自定义 labelRenderer/hoverRenderer（白字黑阴影）。 |
 
 ---
 

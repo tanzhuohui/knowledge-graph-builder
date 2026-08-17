@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "knowledge-graph-builder"
-version = "1.13.0"
+version = "1.14.0"
 description = "从文档/网页/Markdown 抽取实体关系，构建可编辑、可双向同步 Wiki 的知识图谱"
 readme = "README.md"
 requires-python = ">=3.10"
