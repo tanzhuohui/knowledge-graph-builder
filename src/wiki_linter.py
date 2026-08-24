@@ -132,11 +132,13 @@ class WikiLinter:
 只输出 JSON，不要其他内容。
 """
             try:
-                provider = self.llm_config["llm"].get("provider", "ollama")
-                if provider == "lmstudio":
-                    result = self._call_lmstudio(prompt)
-                else:
+                provider = self.llm_config["llm"].get("provider", "ollama").lower()
+                if provider == "ollama":
                     result = self._call_ollama(prompt)
+                else:
+                    # lmstudio / local(llama-server) / openai / dashscope 等 OpenAI 兼容端点
+                    # 统一走 /chat/completions（与 extractor._call_llm 的 provider 路由约定一致）
+                    result = self._call_lmstudio(prompt)
 
                 parsed = json.loads(result)
                 resolved.append({

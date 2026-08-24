@@ -12,6 +12,8 @@ import time
 import copy
 import hashlib
 import yaml
+import concurrent.futures
+import threading
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
@@ -29,37 +31,114 @@ from src.incremental_tracker import IncrementalTracker
 from src.vector_store import VectorStore
 from src.schema_analyzer import SchemaAnalyzer
 
+# 并发抽取时保护共享状态的锁（all_triples 累积、断点写盘、失败集合）
+_extract_lock = threading.Lock()
+
+
+def _process_one(extractor, vector_store, chunk, low_conf):
+    """单 chunk 的抽取工作单元：RAG 检索 + 三元组抽取。供线程池并发调用。"""
+    related_contexts = None
+    if vector_store:
+        related_contexts = vector_store.query(chunk["text"], k=3)
+        related_contexts = [rc for rc in related_contexts if rc["chunk"]["id"] != chunk["id"]]
+    return extractor.extract(chunk["text"], chunk["id"], related_contexts,
+                             image_path=chunk.get("image_path"), low_conf_out=low_conf)
+
+
+def _json_default(o):
+    """json.dump 遇到不可序列化对象时的兜底转换。
+
+    图谱节点属性（如 types）在内存中以 set 存储，GraphML/GEXF 原生支持，
+    但 json.dump 不支持 set → 崩溃（TypeError: set is not JSON serializable）。
+    这里统一把集合类转成排序后的 list（确定性、可 diff），其余兜底转 str。
+    """
+    if isinstance(o, (set, frozenset)):
+        return sorted(o)
+    if isinstance(o, tuple):
+        return list(o)
+    if isinstance(o, bytes):
+        return o.decode("utf-8", "replace")
+    return str(o)
+
 
 def _atomic_write_json(path, obj, retries=8, backoff=1.5, indent=2):
     """原子写 JSON：先写临时文件再 os.replace 落盘；对瞬时锁
     (PermissionError / OSError，如 Windows Defender 实时扫描短暂锁定大文件)
     做指数退避重试，避免整轮运行在最后一步功亏一篑。
 
-    返回前保证 path 已是新内容；任何失败都会清理临时文件并向上抛出。
+    对 Windows WinError 5（目标文件被占用 / 只读位）额外处理：先尝试清除只读位
+    并删除被占目标，若目标仍无法删除（被其他进程独占）则改用备用文件名
+    (.fallback_<rand>) 落盘，保证数据绝不静默丢弃；任何失败都会清理临时文件。
     """
     import tempfile as _tf
     d = os.path.dirname(path) or "."
+
+    def _dump_to(tmp_path):
+        fd, tmp = _tf.mkstemp(dir=d, suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=indent, default=_json_default)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, tmp_path)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+
+    def _fallback_save(reason):
+        # 用备用名落盘保住数据；原 path 仍被锁则不动
+        alt = path + ".fallback_" + os.urandom(4).hex()
+        try:
+            _dump_to(alt)
+            print(f"  [write-fallback] {os.path.basename(path)} {reason}，"
+                  f"已改存 {os.path.basename(alt)}（原文件锁释放后可手动合并）", flush=True)
+            return True
+        except OSError:
+            return False
+
     last_err = None
     for attempt in range(retries):
         fd, tmp = _tf.mkstemp(dir=d, suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(obj, f, ensure_ascii=False, indent=indent)
+                json.dump(obj, f, ensure_ascii=False, indent=indent, default=_json_default)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, path)
-            return
-        except (PermissionError, OSError) as e:
-            last_err = e
             try:
-                os.unlink(tmp)
+                os.replace(tmp, path)
+                return
+            except (PermissionError, OSError) as e:
+                last_err = e
+                # 目标被占用/只读位：清只读并尝试删除目标，下轮重试；
+                # 若目标仍删不掉（被进程独占）则立即改备用名落盘，避免整轮崩溃丢数据
+                if isinstance(e, PermissionError) and os.path.exists(path):
+                    try:
+                        os.chmod(path, 0o666)
+                    except OSError:
+                        pass
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                    if os.path.exists(path) and _fallback_save("被其他进程占用"):
+                        return
+                if attempt < retries - 1:
+                    print(f"  [write-retry] {os.path.basename(path)} 被锁({type(e).__name__})，"
+                          f"{backoff * (2 ** attempt):.1f}s 后重试 ({attempt + 1}/{retries})", flush=True)
+                    time.sleep(backoff * (2 ** attempt))
+                    continue
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
             except OSError:
                 pass
-            if attempt < retries - 1:
-                print(f"  [write-retry] {os.path.basename(path)} 被锁({type(e).__name__})，"
-                      f"{backoff * (2 ** attempt):.1f}s 后重试 ({attempt + 1}/{retries})", flush=True)
-                time.sleep(backoff * (2 ** attempt))
-                continue
+    # 全部重试耗尽：兜底保存到备用名，绝不静默丢弃数据
+    if _fallback_save("多次重试失败"):
+        return
     raise last_err
 
 
@@ -169,12 +248,15 @@ def load_existing_graph():
                 else:
                     G = nx.node_link_graph(json.load(open(filepath, encoding="utf-8")), directed=True)
 
-                # 恢复 types 为 set
+                # 恢复 types 为 set；JSON 写端会把 set 序列化为排序 list，这里兼容 list 输入，
+                # 避免误把 list 当成"未知类型"而清空（往返一致）
                 for node, attrs in G.nodes(data=True):
                     t = attrs.get("types", "")
                     if isinstance(t, str) and t:
                         attrs["types"] = set(x.strip() for x in t.split(",") if x.strip())
-                    elif not isinstance(t, set):
+                    elif isinstance(t, (list, set, frozenset)):
+                        attrs["types"] = set(t)
+                    else:
                         attrs["types"] = set()
 
                 return G
@@ -201,8 +283,7 @@ def save_graph(graph, graphs_dir):
 
     import networkx as nx
     json_data = nx.node_link_data(graph)
-    with open(json_path, "w", encoding="utf-8") as f:
-        json.dump(json_data, f, indent=2, ensure_ascii=False, default=str)
+    _atomic_write_json(json_path, json_data, indent=1)
 
     return graphml_path, gexf_path, json_path
 
@@ -466,8 +547,7 @@ def main():
         new_chunks.extend(chunks)
 
         chunk_path = os.path.join(chunks_dir, _chunk_suffix(filepath))
-        with open(chunk_path, "w", encoding="utf-8") as f:
-            json.dump(chunks, f, indent=2, ensure_ascii=False)
+        _atomic_write_json(chunk_path, chunks, indent=2)
     if skipped_files:
         print(f"  [跳过] {skipped_files} 个文件（不支持的格式或读取失败），已安全跳过", flush=True)
 
@@ -543,30 +623,43 @@ def main():
             checkpoint.init_run(len(new_chunks))
 
             extractor = EntityExtractor()
-            for i, chunk in enumerate(new_chunks):
-                if checkpoint.is_done(chunk["id"]):
-                    print(f"  Skipping chunk {i+1}/{len(new_chunks)}: {chunk['id']} (already done)")
-                    # 关键修复：增量模式跳过已完成 chunk 时，必须把断点里已存的三元组
-                    # 重新注入 all_triples，否则 resume 会把这批新三元组静默丢失（只保留旧数据）。
-                    stored = checkpoint.data.get("processed", {}).get(chunk["id"], [])
+            concurrency = int(extractor.llm_config.get("extraction", {}).get("concurrency", 1))
+            todo = [c for c in new_chunks if not checkpoint.is_done(c["id"])]
+            # 续跑：把已完成 chunk 的已存三元组重新注入，避免静默丢失
+            for c in new_chunks:
+                if checkpoint.is_done(c["id"]):
+                    stored = checkpoint.data.get("processed", {}).get(c["id"], [])
                     all_triples.extend(stored)
-                    continue
-                print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
-                related_contexts = None
-                if vector_store:
-                    related_contexts = vector_store.query(chunk["text"], k=3)
-                    related_contexts = [rc for rc in related_contexts if rc["chunk"]["id"] != chunk["id"]]
-                    if related_contexts:
-                        print(f"    → RAG: {len(related_contexts)} similar chunk(s)")
-                try:
-                    triples = extractor.extract(chunk["text"], chunk["id"], related_contexts,
-                                               image_path=chunk.get("image_path"),
-                                               low_conf_out=low_conf)
-                    all_triples.extend(triples)
-                    checkpoint.add_result(chunk["id"], triples)
-                except Exception as e:
-                    print(f"  ERROR on chunk {chunk['id']}: {e}")
-                    failed_chunk_ids.add(chunk["id"])
+
+            if not todo:
+                print(f"  All {len(new_chunks)} chunks already done, skipping extraction")
+            elif concurrency <= 1:
+                for i, chunk in enumerate(todo):
+                    print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
+                    try:
+                        triples = _process_one(extractor, vector_store, chunk, low_conf)
+                        with _extract_lock:
+                            all_triples.extend(triples)
+                            checkpoint.add_result(chunk["id"], triples)
+                    except Exception as e:
+                        print(f"  ERROR on chunk {chunk['id']}: {e}")
+                        with _extract_lock:
+                            failed_chunk_ids.add(chunk["id"])
+            else:
+                print(f"  Extracting {len(todo)}/{len(new_chunks)} chunks (concurrency={concurrency})...")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+                    fut_map = {ex.submit(_process_one, extractor, vector_store, c, low_conf): c for c in todo}
+                    for fut in concurrent.futures.as_completed(fut_map):
+                        chunk = fut_map[fut]
+                        try:
+                            triples = fut.result()
+                            with _extract_lock:
+                                all_triples.extend(triples)
+                                checkpoint.add_result(chunk["id"], triples)
+                        except Exception as e:
+                            print(f"  ERROR on chunk {chunk['id']}: {e}")
+                            with _extract_lock:
+                                failed_chunk_ids.add(chunk["id"])
             print(f"  Incremental extraction finished (see checkpoint for done count)")
         else:
             print("  No new chunks to extract")
@@ -580,30 +673,44 @@ def main():
         checkpoint.init_run(len(new_chunks))
 
         extractor = EntityExtractor()
-        for i, chunk in enumerate(new_chunks):
-            if checkpoint.is_done(chunk["id"]):
-                print(f"  Skipping chunk {i+1}/{len(new_chunks)}: {chunk['id']} (already done)")
-                # 关键修复：跳过已完成 chunk 时，必须把断点里已存的三元组重新注入
-                # all_triples，否则 resume 会把这批新三元组静默丢失（只保留旧数据）。
-                stored = checkpoint.data.get("processed", {}).get(chunk["id"], [])
+        concurrency = int(extractor.llm_config.get("extraction", {}).get("concurrency", 1))
+        todo = [c for c in new_chunks if not checkpoint.is_done(c["id"])]
+        # 续跑：把已完成 chunk 的已存三元组重新注入，避免静默丢失
+        for c in new_chunks:
+            if checkpoint.is_done(c["id"]):
+                stored = checkpoint.data.get("processed", {}).get(c["id"], [])
                 all_triples.extend(stored)
-                continue
-            print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
-            related_contexts = None
-            if vector_store:
-                related_contexts = vector_store.query(chunk["text"], k=3)
-                related_contexts = [rc for rc in related_contexts if rc["chunk"]["id"] != chunk["id"]]
-                if related_contexts:
-                    print(f"    → RAG: {len(related_contexts)} similar chunk(s)")
-            try:
-                triples = extractor.extract(chunk["text"], chunk["id"], related_contexts,
-                                           image_path=chunk.get("image_path"),
-                                           low_conf_out=low_conf)
-                all_triples.extend(triples)
-                checkpoint.add_result(chunk["id"], triples)
-            except Exception as e:
-                print(f"  ERROR on chunk {chunk['id']}: {e}")
-                failed_chunk_ids.add(chunk["id"])
+
+        if not todo:
+            print(f"  All {len(new_chunks)} chunks already done, skipping extraction")
+        elif concurrency <= 1:
+            for i, chunk in enumerate(todo):
+                print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
+                try:
+                    triples = _process_one(extractor, vector_store, chunk, low_conf)
+                    with _extract_lock:
+                        all_triples.extend(triples)
+                        checkpoint.add_result(chunk["id"], triples)
+                except Exception as e:
+                    print(f"  ERROR on chunk {chunk['id']}: {e}")
+                    with _extract_lock:
+                        failed_chunk_ids.add(chunk["id"])
+        else:
+            print(f"  Extracting {len(todo)}/{len(new_chunks)} chunks (concurrency={concurrency})...")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
+                fut_map = {ex.submit(_process_one, extractor, vector_store, c, low_conf): c for c in todo}
+                for fut in concurrent.futures.as_completed(fut_map):
+                    chunk = fut_map[fut]
+                    try:
+                        triples = fut.result()
+                        with _extract_lock:
+                            all_triples.extend(triples)
+                            checkpoint.add_result(chunk["id"], triples)
+                    except Exception as e:
+                        print(f"  ERROR on chunk {chunk['id']}: {e}")
+                        with _extract_lock:
+                            failed_chunk_ids.add(chunk["id"])
+        print(f"  Extraction finished (see checkpoint for done count)")
         # 注意：此处【不】调用 checkpoint.clear()，
         # 以便 LLM 连接中断后，断点文件保留、下次运行可从中断处续跑。
         # 仅当整轮管线成功完成后，才在文末统一清空。

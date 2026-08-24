@@ -1,8 +1,15 @@
 # LLM Knowledge Graph Builder
 
-> 项目版本: v1.14.0 | 最后更新: 2026-08-05
+> 项目版本: v1.16.0 | 最后更新: 2026-08-22
 
 基于大语言模型的知识图谱构建工具。从文档中自动抽取实体和关系，构建结构化知识图谱，并自动编译为可读的 Markdown Wiki。支持**增量更新**和**双向同步**（Obsidian ↔ Graph）。
+
+## v1.16.0 更新亮点 (2026-08-22)
+
+- **本地大模型可选支持**：提供 `config/llm_config_local.yaml` 本地推理模板（Qwen3.6-35B GGUF，64k 上下文 / 2 路并发，llama-server OpenAI 兼容），切换方法与前提详见该文件头注释。默认仍走云端 DeepSeek（`config/llm_config.yaml`）。
+- **Windows 文件锁鲁棒性**：4 处写盘点（抽取 json、图谱 graphml/gexf/json、schema、chunk）全部改为「临时文件 + `os.replace` + 指数退避重试」；撞 `WinError 5` 时清只读位/删目标，仍被占用则改存 `.fallback_*` 备用名，数据绝不静默丢失。
+- **截断容错解析**：`src/extractor.py::_parse_json` 在响应被 `max_tokens` 截断时回收已完整的顶层 JSON 对象，绝不因半截 JSON 整块丢弃。
+- **set 序列化修复**：`json.dump` 增加 `_json_default` 兜底，节点 `types` 集合稳定输出为排序 list，修复 `TypeError: set is not JSON serializable`。
 
 ## 快速开始
 

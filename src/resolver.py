@@ -5,6 +5,11 @@ import yaml
 import requests
 
 
+class ContextOverflowError(Exception):
+    """LLM 服务端因请求超出其上下文窗口而拒绝（HTTP 400 exceed_context_size_error）。"""
+    pass
+
+
 try:
     from Levenshtein import ratio as lev_ratio
 except ImportError:
@@ -33,7 +38,7 @@ except ImportError:
 
 
 class EntityResolver:
-    def __init__(self, threshold=0.85, llm_config_path=None, low_sim_skip=0.6, max_candidates=10):
+    def __init__(self, threshold=0.85, llm_config_path=None, low_sim_skip=0.6, max_candidates=5):
         self.threshold = threshold
         self.low_sim_skip = low_sim_skip
         self.max_candidates = max_candidates
@@ -41,7 +46,7 @@ class EntityResolver:
         llm_cfg = (self.llm_config or {}).get("llm", {})
         self.model = llm_cfg.get("model")
         self.llm_timeout = llm_cfg.get("timeout", 30)
-        self.batch_chunk = int(llm_cfg.get("disambig_chunk_size") or 60)
+        self.batch_chunk = int(llm_cfg.get("disambig_chunk_size") or 24)
         self.disambig_cache_path = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "data", "triples", "_disambig_cache.json",
@@ -187,15 +192,36 @@ class EntityResolver:
         done = reused
         for start in range(0, len(pending), chunk):
             piece = pending[start:start + chunk]
-            sub = self._batch_disambiguate_chunk(piece)
-            for name, val in sub.items():
-                decisions[name] = val
-                cache[name] = val
-            self._save_disambig_cache(cache)
+            self._disambiguate_piece(piece, decisions, cache)
             done += len(piece)
             if progress:
                 print(f"    Disambiguating: {done}/{total} ({100 * done // total}%)", flush=True)
         return decisions
+
+    def _disambiguate_piece(self, piece, decisions, cache):
+        """消歧一个分片并即时写回缓存。
+
+        若批量请求触发服务端上下文超限（ContextOverflowError），自动对半拆分重试，
+        直到单实体仍超限则降级为逐条单点兜底——无论服务端上下文多大都能自愈，
+        不再整片静默失败（旧逻辑会把整片记为 NEW 污染缓存）。
+        """
+        try:
+            sub = self._batch_disambiguate_chunk(piece)
+        except ContextOverflowError:
+            if len(piece) > 1:
+                mid = len(piece) // 2
+                self._disambiguate_piece(piece[:mid], decisions, cache)
+                self._disambiguate_piece(piece[mid:], decisions, cache)
+                return
+            # 单个实体仍超限（候选列表极长）：截断候选后逐条兜底
+            sub = {}
+            for name, cands in piece:
+                d = self._ask_llm(name, cands[:8])
+                sub[name] = d if d else name
+        for name, val in sub.items():
+            decisions[name] = val
+            cache[name] = val
+        self._save_disambig_cache(cache)
 
     def _batch_disambiguate_chunk(self, chunk_items):
         """对单个分片做一次批量 LLM 询问，返回 {name: canonical_or_name}。"""
@@ -214,6 +240,8 @@ class EntityResolver:
         raw = ""
         try:
             raw = self._call_llm_raw(prompt)
+        except ContextOverflowError:
+            raise
         except Exception:
             raw = ""
         obj = {}
@@ -275,6 +303,9 @@ class EntityResolver:
 
         对网络超时/连接错误做 3 次重试（指数退避），避免单次 DashScope
         抖动就打挂整轮运行。连续失败则返回空字符串，由调用方降级处理。
+
+        若服务端返回 400 且明确是上下文超限（exceed_context_size_error），
+        则抛出 ContextOverflowError 交由上层对半拆分重试，不再盲目重试。
         """
         if timeout is None:
             timeout = self.llm_timeout
@@ -283,26 +314,36 @@ class EntityResolver:
         provider = (llm.get("provider", "ollama") or "ollama").lower()
         api_key = llm.get("api_key", "")
         model = llm.get("model")
+        max_tokens = int(llm.get("max_tokens", 4096))
         last_err = None
         for attempt in range(3):
             try:
                 if provider == "ollama":
                     resp = requests.post(
                         f"{llm['base_url'].rstrip('/')}/api/generate",
-                        json={"model": model, "prompt": prompt, "stream": False},
+                        json={"model": model, "prompt": prompt, "stream": False,
+                              "options": {"temperature": llm.get("temperature", 0), "num_predict": max_tokens}},
                         timeout=timeout,
                     )
                 else:
                     resp = requests.post(
                         f"{llm['base_url'].rstrip('/')}/chat/completions",
                         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                        json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0},
+                        json={"model": model, "messages": [{"role": "user", "content": prompt}],
+                              "temperature": 0, "max_tokens": max_tokens},
                         timeout=timeout,
                     )
+                if resp.status_code == 400:
+                    body = (resp.text or "").lower()
+                    if "context" in body or "exceed" in body or "n_ctx" in body:
+                        raise ContextOverflowError(resp.text)
+                    resp.raise_for_status()
                 resp.raise_for_status()
                 if provider == "ollama":
                     return resp.json().get("response", "")
                 return resp.json()["choices"][0]["message"]["content"]
+            except ContextOverflowError:
+                raise
             except Exception as e:
                 last_err = e
                 if attempt < 2:
@@ -353,7 +394,7 @@ class EntityResolver:
         resp = requests.post(
             f"{base_url}/chat/completions",
             headers=headers,
-            json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0},
+            json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 256},
             timeout=self.llm_timeout,
         )
         result = resp.json()["choices"][0]["message"]["content"].strip().strip('"')
@@ -372,7 +413,7 @@ class EntityResolver:
         resp = requests.post(
             f"{base_url}/chat/completions",
             headers=headers,
-            json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0},
+            json={"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 256},
             timeout=self.llm_timeout,
         )
         result = resp.json()["choices"][0]["message"]["content"].strip().strip('"')
@@ -385,7 +426,7 @@ class EntityResolver:
         base_url = self.llm_config["llm"]["base_url"]
         resp = requests.post(
             f"{base_url}/api/generate",
-            json={"model": model, "prompt": prompt, "stream": False},
+            json={"model": model, "prompt": prompt, "stream": False, "options": {"temperature": 0, "num_predict": 256}},
             timeout=self.llm_timeout,
         )
         result = resp.json().get("response", "").strip().strip('"')

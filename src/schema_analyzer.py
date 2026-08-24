@@ -151,24 +151,50 @@ class SchemaAnalyzer:
         timeout = self.llm_config["llm"].get("timeout", 120)
 
         if provider == "ollama":
-            resp = requests.post(
-                f"{base_url}/api/generate",
-                json={"model": model, "prompt": prompt, "stream": False},
-                timeout=timeout,
-            )
-            return resp.json().get("response", "")
+            try:
+                resp = requests.post(
+                    f"{base_url}/api/generate",
+                    json={"model": model, "prompt": prompt, "stream": False},
+                    timeout=timeout,
+                )
+                resp.raise_for_status()
+                return resp.json().get("response", "")
+            except Exception as e:
+                # 网络/HTTP 异常时跳过该 batch，不让整轮 schema 分析崩溃
+                # （analyze() 会把空串交给 _parse_json 触发 ValueError -> continue 跳过）
+                print(f"    [WARN] schema LLM 调用失败（ollama）: {e}；跳过本批")
+                return ""
         else:
             headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
             payload = {
                 "model": model,
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.1,
+                # 2026-08-19: 本地 Qwen3.6 是 thinking 模型，无 max_tokens 时对大批次
+                # schema 分析会无限输出推理，37 tok/s 下可跑 20-40 分钟撞 ReadTimeout。
+                # 限 16384 token(约 7 分钟) 兜底；若 JSON 被截断，analyze() 的
+                # _parse_json ValueError 会被捕获并 continue 跳过该批，不会中断流程。
+                "max_tokens": 16384,
             }
-            resp = requests.post(
-                f"{base_url}/chat/completions",
-                headers=headers, json=payload, timeout=timeout,
-            )
-            return resp.json()["choices"][0]["message"]["content"]
+            try:
+                resp = requests.post(
+                    f"{base_url}/chat/completions",
+                    headers=headers, json=payload, timeout=timeout,
+                )
+            except Exception as e:
+                # 连接/超时异常：跳过本批，避免整轮崩溃
+                print(f"    [WARN] schema LLM 调用失败（openai）: {e}；跳过本批")
+                return ""
+            # 服务端可能返回错误体（如 400 上下文超限 / 503 加载中 / 429 繁忙），
+            # 这种响应没有 choices 字段，直接取会 KeyError 打挂整轮。改为告警并跳过本批。
+            if resp.status_code != 200:
+                print(f"    [WARN] schema LLM HTTP {resp.status_code}: {resp.text[:200]}；跳过本批")
+                return ""
+            data = resp.json()
+            if "choices" not in data:
+                print(f"    [WARN] schema LLM 响应无 choices 字段: {str(data)[:200]}；跳过本批")
+                return ""
+            return data["choices"][0]["message"]["content"]
 
     def _parse_json(self, raw):
         m = re.search(r'\{.*\}', raw, re.DOTALL)
@@ -281,6 +307,38 @@ class SchemaAnalyzer:
         return True
 
     def update_schema(self, new_schema):
-        with open(self.schema_path, "w", encoding="utf-8") as f:
+        """原子写 schema.json，并对瞬时锁(PermissionError/OSError，如
+        Windows Defender 实时扫描 / 云盘同步短暂锁定)做退避重试；
+        全部失败则改备用名落盘保住数据，不使整轮运行崩溃。"""
+        import tempfile as _tf
+        import time as _t
+        path = self.schema_path
+        d = os.path.dirname(path) or "."
+        last_err = None
+        for attempt in range(8):
+            fd, tmp = _tf.mkstemp(dir=d, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(new_schema, f, indent=2, ensure_ascii=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    os.chmod(path, 0o666)
+                except OSError:
+                    pass
+                os.replace(tmp, path)
+                print(f"  Schema updated: {path}")
+                return
+            except (PermissionError, OSError) as e:
+                last_err = e
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                if attempt < 7:
+                    _t.sleep(1.5 * (2 ** attempt))
+                    continue
+        fb = f"{path}.fallback_{int(_t.time())}"
+        with open(fb, "w", encoding="utf-8") as f:
             json.dump(new_schema, f, indent=2, ensure_ascii=False)
-        print(f"  Schema updated: {self.schema_path}")
+        print(f"  [warn] schema.json 被锁，已改备用名落盘: {fb}")

@@ -27,13 +27,41 @@ class CheckpointManager:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, ensure_ascii=False)
-            os.replace(tmp_path, self.checkpoint_path)
-        except Exception:
+            self._replace_with_retry(tmp_path)
+        finally:
+            # 无论成功/失败/放弃，清理临时文件（os.replace 成功后 tmp 已不存在，unlink 抛错被吞）
             try:
                 os.unlink(tmp_path)
             except OSError:
                 pass
-            raise
+
+    def _replace_with_retry(self, tmp_path, retries=5, backoff=1.0):
+        """os.replace 抗 Windows 瞬时锁：目标被锁(WinError 5 / Errno 13)时先清只读位
+        + 尝试删除被占目标，再做指数退避重试；仍失败则打印醒目告警后放弃——checkpoint
+        是续跑优化，写失败只失去磁盘断点，不应让整轮抽取崩溃（与 run_extraction.py
+        的 _atomic_write_json 同思路，仅不落备用名，因 checkpoint 路径固定）。"""
+        for attempt in range(retries):
+            try:
+                os.replace(tmp_path, self.checkpoint_path)
+                return
+            except (PermissionError, OSError) as e:
+                path = self.checkpoint_path
+                if isinstance(e, PermissionError) and os.path.exists(path):
+                    try:
+                        os.chmod(path, 0o666)
+                    except OSError:
+                        pass
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                if attempt < retries - 1:
+                    print(f"  [checkpoint-write-retry] {os.path.basename(path)} 被锁({type(e).__name__})，"
+                          f"{backoff * (2 ** attempt):.1f}s 后重试 ({attempt + 1}/{retries})", flush=True)
+                    time.sleep(backoff * (2 ** attempt))
+                    continue
+        print(f"  [WARN] checkpoint 写盘失败（{retries} 次重试后仍被锁），本轮抽取继续但失去磁盘断点续跑能力",
+              flush=True)
 
     def init_run(self, total_chunks):
         if not self.data.get("created_at"):
@@ -112,6 +140,7 @@ class EntityExtractor:
                 related_section += f"\n--- 相关片段 {i+1} (相似度: {ctx['score']:.2f}) ---\n{ctx['chunk']['text'][:500]}\n"
             prompt_body += related_section
 
+        max_triples = int(self.llm_config.get("extraction", {}).get("max_triples_per_chunk", 60))
         prompt_body += f"""
 【提取要求】
 1. 实体类型: {", ".join(entity_types)}
@@ -125,7 +154,7 @@ class EntityExtractor:
     "object": "实体 B",
     "object_type": "ORGANIZATION",
     "confidence": 0.95,
-    "source_text": "原文引用"
+    "source_text": "行59: 阻塞调整原理"
   }}
 ]
 
@@ -134,6 +163,8 @@ class EntityExtractor:
 - 关系必须有明确的方向性
 - 不确定的关系标注 confidence < 0.7
 - 优先从【文本内容】中抽取，【相关上下文】仅作为补充参考
+- source_text 必须是能定位出处的极短片段（如示例 "行59: 阻塞调整原理"），不超过 20 字，严禁照抄整行/整段原文；上下文已提供，无需重复
+- 硬约束：每个 chunk 最多输出 {max_triples} 条三元组。若实体关系超过此数量，只保留最重要的 {max_triples} 条，宁可漏掉次要关系也不要超出；这是硬性上限，必须严格遵守
 """
         return prompt_body
 
@@ -151,6 +182,7 @@ class EntityExtractor:
                 related_section += f"\n--- 相关片段 {i+1} (相似度: {ctx['score']:.2f}) ---\n{ctx['chunk']['text'][:500]}\n"
             prompt_body += related_section
 
+        max_triples = int(self.llm_config.get("extraction", {}).get("max_triples_per_chunk", 60))
         prompt_body += f"""
 【提取要求】
 1. 实体类型: {", ".join(entity_types)}
@@ -164,7 +196,7 @@ class EntityExtractor:
     "object": "实体 B",
     "object_type": "ORGANIZATION",
     "confidence": 0.95,
-    "source_text": "图片中可见的内容描述"
+    "source_text": "图表标题: 电力曲线"
   }}
 ]
 
@@ -174,6 +206,8 @@ class EntityExtractor:
 - 不确定的关系标注 confidence < 0.7
 - 优先从图片可见内容中抽取
 - 如果图片中没有可抽取的内容，返回 []
+- source_text 只写能定位出处的极短片段（如 "图中标题: XX"），不超过 20 字，禁止大段照抄图片内容
+- 硬约束：每个 chunk 最多输出 {max_triples} 条三元组。若实体关系超过此数量，只保留最重要的 {max_triples} 条，宁可漏掉次要关系也不要超出；这是硬性上限，必须严格遵守
 """
         return prompt_body
 
@@ -200,6 +234,7 @@ class EntityExtractor:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": self.llm_config["llm"].get("temperature", 0),
+            "max_tokens": self.llm_config["llm"].get("max_tokens", 4096),
         }
 
         for attempt in range(max_retries):
@@ -233,6 +268,7 @@ class EntityExtractor:
             "model": model,
             "messages": [{"role": "user", "content": prompt}],
             "temperature": self.llm_config["llm"].get("temperature", 0),
+            "max_tokens": self.llm_config["llm"].get("max_tokens", 4096),
         }
         # chat_template_kwargs 仅对支持"思考"(thinking)的模型有意义
         # （如 Qwen3 / Gemma 等推理模型），关闭思考可稳定输出结构化 JSON。
@@ -285,6 +321,7 @@ class EntityExtractor:
             "stream": False,
             "options": {
                 "temperature": self.llm_config["llm"].get("temperature", 0),
+                "num_predict": self.llm_config["llm"].get("max_tokens", 4096),
             },
         }
 
@@ -342,6 +379,7 @@ class EntityExtractor:
                 ],
             }],
             "temperature": self.llm_config["llm"].get("temperature", 0),
+            "max_tokens": self.llm_config["llm"].get("max_tokens", 4096),
         }
 
         for attempt in range(max_retries):
@@ -375,7 +413,7 @@ class EntityExtractor:
             "prompt": prompt,
             "images": [image_b64],
             "stream": False,
-            "options": {"temperature": self.llm_config["llm"].get("temperature", 0)},
+            "options": {"temperature": self.llm_config["llm"].get("temperature", 0), "num_predict": self.llm_config["llm"].get("max_tokens", 4096)},
         }
 
         for attempt in range(max_retries):
@@ -397,10 +435,13 @@ class EntityExtractor:
         start = raw_text.find('[')
         if start == -1:
             raise ValueError(f"No JSON array found in response: {raw_text[:200]}")
-        depth = 0
+        arr_depth = 0
+        obj_depth = 0
         in_string = False
         escape_next = False
-        for i in range(start, len(raw_text)):
+        last_complete_object_end = -1  # 最后一个“已完整闭合的顶层对象”的 '}' 位置
+        n = len(raw_text)
+        for i in range(start, n):
             ch = raw_text[i]
             if escape_next:
                 escape_next = False
@@ -414,11 +455,23 @@ class EntityExtractor:
             if in_string:
                 continue
             if ch == '[':
-                depth += 1
+                arr_depth += 1
             elif ch == ']':
-                depth -= 1
-                if depth == 0:
+                arr_depth -= 1
+                if arr_depth == 0:
                     return json.loads(raw_text[start:i + 1])
+            elif ch == '{':
+                obj_depth += 1
+            elif ch == '}':
+                obj_depth -= 1
+                if arr_depth == 1 and obj_depth == 0:
+                    last_complete_object_end = i  # 顶层对象完整结束
+        # 走到末尾仍未闭合 ']' => 响应被 max_tokens 截断
+        if last_complete_object_end != -1:
+            recovered = raw_text[start:last_complete_object_end + 1] + ']'
+            n_obj = recovered.count('}')
+            print(f"  [WARN] 响应在 max_tokens 处被截断，已回收 {n_obj} 条完整三元组，丢弃未完成的尾部对象。")
+            return json.loads(recovered)
         raise ValueError(f"Unbalanced brackets in response: {raw_text[:200]}")
 
     def extract(self, text, chunk_id="unknown", related_contexts=None, image_path=None, low_conf_out=None):

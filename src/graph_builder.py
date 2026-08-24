@@ -2,6 +2,54 @@ import networkx as nx
 import json
 import os
 import copy
+import tempfile
+import time
+import random
+
+
+def _safe_write_nx(write_fn, filepath, label):
+    """抗锁写盘：先写同目录临时文件，再 os.replace 原子落盘。
+
+    撞 PermissionError/WinError 5（Defender 实时扫描、云盘同步、其他进程
+    瞬时占用）时：清目标只读位 + 尝试删除目标后重试；持续被锁则改备用名
+    落盘，绝不静默崩溃丢失图谱数据。
+    """
+    d = os.path.dirname(filepath) or "."
+    os.makedirs(d, exist_ok=True)
+    last_err = None
+    for attempt in range(8):
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".kgtmp_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb"):
+                pass  # 关闭占位 fd，交给 nx 以路径方式写入
+            write_fn(tmp)
+            os.replace(tmp, filepath)
+            print(f"  Saved {label}: {filepath}")
+            return
+        except (PermissionError, OSError) as e:
+            last_err = e
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            if attempt < 7:
+                try:
+                    os.chmod(filepath, 0o666)
+                except OSError:
+                    pass
+                try:
+                    os.remove(filepath)
+                except OSError:
+                    pass
+                time.sleep(1.5 * (2 ** attempt))
+                continue
+    fb = f"{filepath}.fallback_{random.randint(1000, 9999)}"
+    try:
+        write_fn(fb)
+        print(f"  [warn] 常规路径被锁，已改备用名落盘: {fb}")
+        return
+    except Exception as e2:
+        raise last_err from e2
 
 
 class GraphBuilder:
@@ -89,7 +137,6 @@ class GraphBuilder:
         }
 
     def save_graphml(self, filepath):
-        os.makedirs(os.path.dirname(filepath) if os.path.dirname(filepath) else ".", exist_ok=True)
         g = copy.deepcopy(self.graph)
         for node, attrs in g.nodes(data=True):
             if "types" in attrs and isinstance(attrs["types"], (set, list)):
@@ -101,11 +148,9 @@ class GraphBuilder:
                         sorted(list(val)) if isinstance(val, set) else val,
                         ensure_ascii=False,
                     )
-        nx.write_graphml(g, filepath)
-        print(f"  Saved GraphML: {filepath}")
+        _safe_write_nx(lambda p: nx.write_graphml(g, p), filepath, "GraphML")
 
     def save_gexf(self, filepath):
-        os.makedirs(os.path.dirname(filepath) if os.path.dirname(filepath) else ".", exist_ok=True)
         g = copy.deepcopy(self.graph)
         for node, attrs in g.nodes(data=True):
             if "types" in attrs and isinstance(attrs["types"], (set, list)):
@@ -117,8 +162,7 @@ class GraphBuilder:
                         sorted(list(val)) if isinstance(val, set) else val,
                         ensure_ascii=False,
                     )
-        nx.write_gexf(g, filepath)
-        print(f"  Saved GEXF: {filepath}")
+        _safe_write_nx(lambda p: nx.write_gexf(g, p), filepath, "GEXF")
 
     def get_node_lists(self):
         return list(self.graph.nodes(data=True))

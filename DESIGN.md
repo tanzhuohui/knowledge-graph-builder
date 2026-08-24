@@ -406,6 +406,43 @@ Windows 上 `open()` 默认用 locale 编码（cp936/GBK），而项目全链路
 
 ---
 
+### 2.15 本地 LLM 适配与抽取吞吐调优 (v1.15.0)
+
+以下为 I 盘上针对**本地 llama-server（Qwen3.6-35B-A3B GGUF）**部署做的调优记录。H 盘默认走云端 DeepSeek，但仍保留了其中的通用加固：
+
+- **客户端可控并发**（`scripts/run_extraction.py`）：抽取主循环由纯串行 `for` 改为 `ThreadPoolExecutor`，并发路数读 `config/llm_config.yaml` 的 `extraction.concurrency`（默认 1 时完全保持原串行行为，向后兼容）；用锁保护 `all_triples` 累积、checkpoint 写盘与失败集。云端无需并发，保持默认串行即可。
+- **生成上限**（`llm.max_tokens`）：注入到全部 LLM 请求 payload，防止个别长 chunk 无限生成触发 ReadTimeout。
+- **单 chunk 三元组硬上限**（`extraction.max_triples_per_chunk`，默认 60）：配合 `source_text ≤ 20 字` 的 prompt 约束，从源头压低单 chunk 输出量，避免撞 `max_tokens` 被截断。
+- **截断容错解析**（`src/extractor.py::_parse_json`）：响应被 `max_tokens` 截断时，回收已完整的顶层 JSON 对象（打印 `[WARN] 已回收 N 条`），绝不因半截 JSON 整块丢弃；完全无 JSON 时仍正确抛错。
+- **消歧上下文自愈**（`src/resolver.py`）：新增 `ContextOverflowError`，批量消歧若触发服务端上下文超限（HTTP 400 `exceed_context_size_error`），自动对半拆分递归重试；单片仍超限则截断候选逐条兜底。
+- **本地推理参数要点**（仅本地路线，详见 `config/llm_config_local.yaml`）：`llama-server` 需 `-c 65536 -np 2`（64k/2，单槽 32k，满足 schema 分析 ~26k token 批次；KV ≈ 5.0 GiB 可放 8GB 卡，128k/2 会 OOM），客户端 `extraction.concurrency: 2` 对齐；`timeout: 1800`、`max_tokens: 16384`。本地 GGUF 为纯文本权重，视觉与向量 embedding 走云端 DashScope。
+
+#### 2.15.3 性能基线（本地路线参考，RTX 5060 8GB / Ryzen 5 7500F 6 核）
+
+4 并发时总吞吐 ≈ 17 t/s（单 slot ≈ 4.33 t/s，瓶颈为共享 6 核 CPU 上的 MoE 专家层）；64k/2 配置下为 2 路并发。
+
+### 2.16 Windows 文件锁鲁棒性 + 通用加固 (v1.16.0)
+
+#### 2.16.2 Windows 瞬时文件锁 → 写盘点全加固
+
+Windows 上 Defender 实时扫描 / 云盘同步 / 其他进程短暂独占会锁住产出文件，`open(w)` / `os.replace` 直写大文件时抛 `PermissionError: WinError 5` / `Errno 13`，管线往往在跑了几小时、最后一步落盘时功亏一篑。因此把全部关键写盘点改为抗锁原子写：
+
+1. **`scripts/run_extraction.py::_atomic_write_json`**（统一 JSON 落盘）：同目录 `mkstemp` 临时文件 → 写入并 `fsync` → `os.replace` 原子替换；撞 `PermissionError` 时先清只读位（`chmod 0o666`）+ 尝试删除被占目标，仍失败立即改存 `.fallback_<rand>` 备用名保住数据；整体 8 次 × 1.5s 指数退避；任何路径失败都清理临时文件，数据绝不静默丢弃。
+2. **`scripts/run_extraction.py::save_graph`**（图谱 JSON）：改用 `_atomic_write_json`。
+3. **`src/graph_builder.py::save_graphml / save_gexf`**：`mkstemp` + `os.replace` 抗锁原子写。
+4. **`src/schema_analyzer.py::update_schema`**：抗锁原子写 + `.fallback_<时间戳>` 兜底。
+5. **chunk 落盘**（`scripts/run_extraction.py` [1/9] 分块写 `data/chunks/`）：同样改走 `_atomic_write_json`。
+
+#### 2.16.3 set 序列化兜底 (`_json_default`)
+
+图谱节点属性 `types` 在内存中为 `set`，GraphML/GEXF 原生支持，但 `json.dump` 不支持，实测崩溃复现：`TypeError: Object of type set is not JSON serializable`（当时 pipeline 已跑到建图最后一步）。`_atomic_write_json` 通过 `default=_json_default` 兜底：`set/frozenset → sorted list`、`tuple → list`、`bytes → utf-8`，其余转 str。产物 `knowledge_graph.json` 中 `types` 为确定性排序 list（可 diff、可往返还原为 set）。
+
+#### 2.16.4 ollama 一致性修复
+
+`src/extractor.py::_call_ollama`（文本）的 `options` 补上 `num_predict`（默认取 `llm.max_tokens`，缺省 4096），与 `_call_ollama_vision` 一致，防止 ollama provider 下无生成长度上限。
+
+---
+
 ## 三、使用方法
 
 ### 3.1 快速开始

@@ -200,6 +200,20 @@ Web UI 的图谱可视化能力全面升级，从「D3 抽样视图」扩展到�
 - [x] **构建并验证向量索引**: 已运行 `--rebuild` 构建 `data/chunks/vector_index.json`，现已是 **1024 维 API 版**（`backend=api`、6873 chunks、约 200MB），混合搜索可用；修复过程中发现并解决了 DashScope 每批条数上限（→8 条/批）与查询路径未传 config（→0 结果）两个连带 Bug。
 - [x] **静默回退 Bug 修复**: 见 §1.15 —— `build_index()` 增加批次/整体重试 + 失败醒目告警 + `backend` 字段持久化，杜绝"伪 API 索引"。
 
+## 4.5 v1.15.0 / v1.16.0（I 盘合并记录，2026-08-22）
+
+从 I 盘（本地 llama-server 部署实验）合并回 H 盘（默认云端 DeepSeek）的改动，统一为"云端默认、本地可选"口径：
+
+- [x] **本地大模型可选支持** (`config/llm_config_local.yaml`)：Qwen3.6-35B GGUF 本地推理模板（64k 上下文 / 2 路并发、`max_tokens: 16384`、`timeout: 1800`），切换说明见文件头注释；H 盘默认仍走云端 `config/llm_config.yaml`（DeepSeek）。
+- [x] **Windows 文件锁鲁棒性**: 4 处写盘点（`_atomic_write_json`、`save_graph`、`graph_builder.save_graphml/gexf`、`schema_analyzer.update_schema`、chunk 落盘）全部改为「临时文件 + `os.replace` + 指数退避重试 + `.fallback_*` 兜底」，数据绝不静默丢失。
+- [x] **截断容错解析** (`src/extractor.py::_parse_json`): 响应被 `max_tokens` 截断时回收已完整顶层 JSON 对象，不再整块丢弃。
+- [x] **set 序列化修复** (`_json_default`): 解决 `TypeError: set is not JSON serializable`，`types` 稳定输出为排序 list。
+- [x] **消歧上下文自愈** (`src/resolver.py`): `ContextOverflowError` + 对半拆分递归重试 + 单实体候选截断兜底。
+- [x] **并发抽取** (`scripts/run_extraction.py`): `ThreadPoolExecutor` + 全局锁（默认 1 串行，向后兼容），`_json_default`、`load_existing_graph` 类型恢复。
+- [x] **max_tokens 注入**: 全部 LLM 调用路径（含 ollama 文本 `num_predict` 补齐）。
+- [x] **provider 路由修复** (`src/wiki_linter.py`): 与 extractor 对齐。
+- [x] **清理**: 两盘根目录孤儿 `llm_config.yaml`、I 盘 16 个 `tmp*.tmp` + fallback 备份、`Run_bat.txt`；H 盘合入 `run_extractor.bat`。
+
 ---
 
 ## 5. 重要文件索引
