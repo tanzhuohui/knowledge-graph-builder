@@ -45,6 +45,23 @@ def _process_one(extractor, vector_store, chunk, low_conf):
                              image_path=chunk.get("image_path"), low_conf_out=low_conf)
 
 
+def _print_extract_progress(done_count, total, last_reported_pct):
+    """按 2% 档位打印并发抽取完成度（不具体到哪个 chunk）。
+
+    返回最近一次已打印的百分比档位，以避免重复打印。
+    只在完成度跨过整数 2% 档时输出一行。
+    """
+    if total <= 0:
+        return last_reported_pct
+    pct = int(done_count * 100 / total)
+    # 取整 2% 档位：2/4/6/.../100
+    bucket = (pct // 2) * 2
+    if bucket > last_reported_pct:
+        print(f"  [进度] 已完成 {done_count}/{total} chunk ({bucket}%)", flush=True)
+        return bucket
+    return last_reported_pct
+
+
 def _json_default(o):
     """json.dump 遇到不可序列化对象时的兜底转换。
 
@@ -625,11 +642,22 @@ def main():
             extractor = EntityExtractor()
             concurrency = int(extractor.llm_config.get("extraction", {}).get("concurrency", 1))
             todo = [c for c in new_chunks if not checkpoint.is_done(c["id"])]
-            # 续跑：把已完成 chunk 的已存三元组重新注入，避免静默丢失
-            for c in new_chunks:
-                if checkpoint.is_done(c["id"]):
-                    stored = checkpoint.data.get("processed", {}).get(c["id"], [])
-                    all_triples.extend(stored)
+            # 续跑：把已完成 chunk 的已存三元组重新注入，避免静默丢失。
+            # 幂等去重：增量模式下 all_triples 已从 all_triples.json 加载（588-593），
+            # 上次中断的位置可能不同——若整轮曾落盘成功则该 chunk 三元组已含于加载数据，
+            # 直接 extend 会造成重复注入（重复边 + file_triple_indices 索引错位）。
+            # 因此先移除 old triples（按 source_chunk == chunk id 精确匹配），再注入，
+            # 保证任意断点位置多次重跑都不会产生重复。
+            done_chunk_ids = {c["id"] for c in new_chunks if checkpoint.is_done(c["id"])}
+            if done_chunk_ids:
+                all_triples[:] = [
+                    t for t in all_triples
+                    if t.get("source_chunk") not in done_chunk_ids
+                ]
+                for c in new_chunks:
+                    if checkpoint.is_done(c["id"]):
+                        stored = checkpoint.data.get("processed", {}).get(c["id"], [])
+                        all_triples.extend(stored)
 
             if not todo:
                 print(f"  All {len(new_chunks)} chunks already done, skipping extraction")
@@ -647,6 +675,8 @@ def main():
                             failed_chunk_ids.add(chunk["id"])
             else:
                 print(f"  Extracting {len(todo)}/{len(new_chunks)} chunks (concurrency={concurrency})...")
+                done_count = 0
+                last_reported_pct = 0
                 with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
                     fut_map = {ex.submit(_process_one, extractor, vector_store, c, low_conf): c for c in todo}
                     for fut in concurrent.futures.as_completed(fut_map):
@@ -660,6 +690,10 @@ def main():
                             print(f"  ERROR on chunk {chunk['id']}: {e}")
                             with _extract_lock:
                                 failed_chunk_ids.add(chunk["id"])
+                        done_count += 1
+                        last_reported_pct = _print_extract_progress(
+                            done_count, len(todo), last_reported_pct
+                        )
             print(f"  Incremental extraction finished (see checkpoint for done count)")
         else:
             print("  No new chunks to extract")
@@ -697,6 +731,8 @@ def main():
                         failed_chunk_ids.add(chunk["id"])
         else:
             print(f"  Extracting {len(todo)}/{len(new_chunks)} chunks (concurrency={concurrency})...")
+            done_count = 0
+            last_reported_pct = 0
             with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
                 fut_map = {ex.submit(_process_one, extractor, vector_store, c, low_conf): c for c in todo}
                 for fut in concurrent.futures.as_completed(fut_map):
@@ -710,6 +746,10 @@ def main():
                         print(f"  ERROR on chunk {chunk['id']}: {e}")
                         with _extract_lock:
                             failed_chunk_ids.add(chunk["id"])
+                    done_count += 1
+                    last_reported_pct = _print_extract_progress(
+                        done_count, len(todo), last_reported_pct
+                    )
         print(f"  Extraction finished (see checkpoint for done count)")
         # 注意：此处【不】调用 checkpoint.clear()，
         # 以便 LLM 连接中断后，断点文件保留、下次运行可从中断处续跑。
@@ -868,12 +908,15 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        exit_code = main()
+        sys.exit(exit_code if isinstance(exit_code, int) else 0)
     except KeyboardInterrupt:
         import traceback
         print("\n[!] 已被用户中断 (KeyboardInterrupt)。日志已落盘，可据此定位中断点。")
         traceback.print_exc(file=sys.stdout)
+        sys.exit(130)
     except Exception:
         import traceback
         print("\n[!] 运行异常终止。日志已落盘，可据此回溯问题。")
         traceback.print_exc(file=sys.stdout)
+        sys.exit(1)

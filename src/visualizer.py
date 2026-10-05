@@ -28,6 +28,9 @@ class GraphVisualizer:
         os.makedirs(os.path.dirname(filepath) if os.path.dirname(filepath) else ".", exist_ok=True)
         g = copy.deepcopy(self.graph)
         _scalarize(g)
+        # Gephi 用 attr.name="label" 显示节点名；networkx 默认不写该键，故补 label=节点名
+        for node, attrs in g.nodes(data=True):
+            attrs.setdefault("label", node)
         nx.write_graphml(g, filepath)
         print(f"  Exported GraphML: {filepath}")
         return filepath

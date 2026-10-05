@@ -322,10 +322,6 @@ class SchemaAnalyzer:
                     json.dump(new_schema, f, indent=2, ensure_ascii=False)
                     f.flush()
                     os.fsync(f.fileno())
-                try:
-                    os.chmod(path, 0o666)
-                except OSError:
-                    pass
                 os.replace(tmp, path)
                 print(f"  Schema updated: {path}")
                 return
@@ -336,9 +332,18 @@ class SchemaAnalyzer:
                 except OSError:
                     pass
                 if attempt < 7:
+                    # 仅在被占用的目标上清只读位，避免成功路径把权限改成 0o666
+                    try:
+                        os.chmod(path, 0o666)
+                    except OSError:
+                        pass
                     _t.sleep(1.5 * (2 ** attempt))
                     continue
         fb = f"{path}.fallback_{int(_t.time())}"
-        with open(fb, "w", encoding="utf-8") as f:
-            json.dump(new_schema, f, indent=2, ensure_ascii=False)
-        print(f"  [warn] schema.json 被锁，已改备用名落盘: {fb}")
+        try:
+            with open(fb, "w", encoding="utf-8") as f:
+                json.dump(new_schema, f, indent=2, ensure_ascii=False)
+            print(f"  [warn] schema.json 被锁，已改备用名落盘: {fb}")
+        except OSError:
+            print(f"  [warn] schema.json 被锁且备用名写盘也失败，本轮未保存 schema 更新（不中断管线）。")
+        return

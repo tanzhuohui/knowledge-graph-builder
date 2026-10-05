@@ -141,6 +141,10 @@ class GraphBuilder:
         for node, attrs in g.nodes(data=True):
             if "types" in attrs and isinstance(attrs["types"], (set, list)):
                 attrs["types"] = ", ".join(sorted(list(attrs["types"])))
+            # Gephi 用 attr.name="label" 的键显示节点名；networkx 的 write_graphml
+            # 默认不写 label 键（实体名只在 node id 里），导致 Gephi 打开只见点/边看不到名字。
+            # 故在导出副本上补一个 label 属性 = 节点名（不影响原图与 JSON/GEXF 端）。
+            attrs.setdefault("label", node)
         for u, v, attrs in g.edges(data=True):
             for k, val in list(attrs.items()):
                 if isinstance(val, (set, list, dict)):

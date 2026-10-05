@@ -432,9 +432,40 @@ class EntityExtractor:
                     raise
 
     def _parse_json(self, raw_text):
-        start = raw_text.find('[')
-        if start == -1:
-            raise ValueError(f"No JSON array found in response: {raw_text[:200]}")
+        # 从每个候选 '[' 位置依次尝试解析，避免 LLM 回复中的解释性方括号
+        # （如"结果见 [1,2,3] 如下："）被误判为数组起点。真正的三元组数组
+        # 会在后续候选起点被命中。存在多个可解析数组时，优先选三元组形状
+        # （元素为含 subject/relation/object 的对象）、其次最长者，避免把
+        # 解释文本里的短数组（如 [1,2,3]）当成抽取结果。
+        candidates = []
+        errs = []
+        i = 0
+        while True:
+            start = raw_text.find('[', i)
+            if start == -1:
+                break
+            try:
+                candidates.append(
+                    (start, EntityExtractor._parse_array_from(raw_text, start))
+                )
+                i = start + 1  # 继续探测，收集所有可解析候选
+            except (ValueError, json.JSONDecodeError) as e:
+                errs.append(e)
+                i = start + 1  # 尝试下一个可能的数组起点
+        if candidates:
+            return EntityExtractor._pick_best_array(candidates)
+        if errs:
+            raise ValueError(f"Unbalanced brackets in response: {raw_text[:200]}"
+                             f" (尝试 {len(errs)} 个数组起点均失败)")
+        raise ValueError(f"No JSON array found in response: {raw_text[:200]}")
+
+    @staticmethod
+    def _parse_array_from(raw_text, start):
+        """从指定起点 start 起扫描一个 JSON 数组并解析。
+        - 正常闭合：返回解析结果；
+        - 未闭合（max_tokens 截断）：回收完整顶层对象；
+        - 回收对象无法整段解析时，逐顶层对象兜底。
+        """
         arr_depth = 0
         obj_depth = 0
         in_string = False
@@ -470,9 +501,74 @@ class EntityExtractor:
         if last_complete_object_end != -1:
             recovered = raw_text[start:last_complete_object_end + 1] + ']'
             n_obj = recovered.count('}')
-            print(f"  [WARN] 响应在 max_tokens 处被截断，已回收 {n_obj} 条完整三元组，丢弃未完成的尾部对象。")
-            return json.loads(recovered)
+            try:
+                result = json.loads(recovered)
+                print(f"  [WARN] 响应在 max_tokens 处被截断，已回收 {n_obj} 条完整三元组，丢弃未完成的尾部对象。")
+                return result
+            except json.JSONDecodeError:
+                # 整段仍无法解析（如截断在嵌套数组/字符串内）：逐顶层对象兜底
+                objects = EntityExtractor._extract_top_level_objects(
+                    raw_text[start:last_complete_object_end + 1]
+                )
+                if objects:
+                    print(f"  [WARN] 响应在 max_tokens 处被截断，逐对象兜底回收 {len(objects)} 条。")
+                    return objects
         raise ValueError(f"Unbalanced brackets in response: {raw_text[:200]}")
+
+    @staticmethod
+    def _extract_top_level_objects(text):
+        """从一段未闭合的数组体内，用 raw_decode 逐条提取可完整解析的顶层 JSON 对象。
+        返回对象列表；一条解析失败即停止（其后对象已损坏不可信）。
+        """
+        decoder = json.JSONDecoder()
+        results = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            # 跳过空白与分隔符
+            while pos < n and text[pos] in ' \t\r\n,':
+                pos += 1
+            if pos >= n:
+                break
+            if text[pos] != '{':
+                break
+            try:
+                obj, end = decoder.raw_decode(text, pos)
+            except json.JSONDecodeError:
+                break
+            results.append(obj)
+            pos = end
+        return results
+
+    @staticmethod
+    def _pick_best_array(candidates):
+        """从多个可解析数组中挑选最优的——优先三元组形状（元素为 dict 且
+        多数含 subject/relation/object 键）、其次取最长。避免把 LLM 回复
+        解释文本里的短数组（如 [1,2,3]）当成真正的抽取结果。
+        """
+        def triple_shape(arr):
+            if not isinstance(arr, list) or not arr:
+                return -1
+            objs = [e for e in arr if isinstance(e, dict)]
+            if not objs:
+                return -1
+            score = sum(
+                1 for e in objs
+                if all(k in e for k in ("subject", "relation", "object"))
+                and isinstance(e.get("subject"), (str,)) and isinstance(e.get("object"), (str,))
+            )
+            return score
+
+        by_start = {}
+        for start, result in candidates:
+            by_start[start] = result
+
+        # 三元组形状得分最高者优先；并列时取更长
+        best_start = max(
+            candidates,
+            key=lambda c: (triple_shape(c[1]), len(c[1])),
+        )[0]
+        return by_start[best_start]
 
     def extract(self, text, chunk_id="unknown", related_contexts=None, image_path=None, low_conf_out=None):
         """抽取三元组。
