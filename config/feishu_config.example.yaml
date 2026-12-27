@@ -1,0 +1,11 @@
+# 飞书同步配置模板（可提交，不含真实密钥）
+# 使用方法：
+#   cp config/feishu_config.example.yaml config/feishu_config.yaml
+# 然后把 YOUR_* 占位符换成真实值。
+# config/feishu_config.yaml 已加入 .gitignore，请勿强制添加到 Git。
+feishu:
+  app_id: "YOUR_APP_ID"
+  app_secret: "YOUR_APP_SECRET"
+  # space_id 是待同步知识空间的 ID，可在知识空间 URL 中找到：
+  # https://your-company.feishu.cn/wiki/space/YOUR_SPACE_ID
+  space_id: "YOUR_WIKI_SPACE_ID"

@@ -11,27 +11,42 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 
-# ===== 生成的产物（无需入库） =====
-data/graphs/
-data/wiki/
-data/chunks/
-data/triples/
+# ===== 生成的产物 / 本地数据（无需入库） =====
+data/graphs*/
+data/wiki*/
+data/chunks*/
+data/triples*/
+# 原始文档体积大且可能含敏感内容，默认只保留已跟踪的 .gitkeep；
+# 如需纳入版本管理，请改用 Git LFS 或显式调整此规则。
+data/raw*/
+logs/
+*.log
 
-# 保留 data/raw/（原始输入文档）与 data/.gitkeep 由你自行管理
-
-# ===== 备份文件 =====
+# ===== 备份文件（含 .bak2 / .bak_vision 等变体） =====
 *.bak
+*.bak[0-9]*
+*.bak_*
+*.bak.*
+*.orig
+*.rej
+*.old
 *.tmp
 *.swp
 
-# ===== 含密钥 / 本地配置（上传版本请改用不带 key 的模板） =====
-config/llm_config.yaml
-config/llm_config.yaml.bak
-config/llm_config_qwen.yaml
-config/feishu_config.yaml
+# ===== 含密钥 / 本地配置（只提交脱敏模板） =====
+config/llm_config*.yaml
+!config/llm_config.example.yaml
+config/feishu_config*.yaml
+!config/feishu_config.example.yaml
 config/chunking_config.yaml.bak
+.env
+.env.*
+!.env.example
+# SchemaAnalyzer 会按本地语料自动演化 schema.json，因此不提交；
+# 新环境可回退读取版本化的 config/schema.example.json。
+schema.json
 
-# 保留：config/schema.json（无密钥）、config/chunking_config.yaml（无密钥）
+# 保留：config/chunking_config.yaml（无密钥）
 
 # ===== 环境 / 虚拟环境 =====
 .venv/

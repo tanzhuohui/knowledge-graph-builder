@@ -2,6 +2,13 @@ import os
 import json
 import networkx as nx
 
+from src.relation_model import (
+    all_relation_types,
+    iter_edge_evidence,
+    normalize_graph_relations,
+    relation_count_by_type,
+)
+
 
 class GraphQuerier:
     def __init__(self, graph_path=None):
@@ -13,10 +20,12 @@ class GraphQuerier:
         if not os.path.exists(filepath):
             raise FileNotFoundError(f"Graph file not found: {filepath}")
         self.graph = nx.read_graphml(filepath)
+        normalize_graph_relations(self.graph)
         return self.graph
 
     def set_graph(self, graph):
         self.graph = graph
+        normalize_graph_relations(self.graph)
 
     def find_entity(self, entity_name):
         if not self.graph.has_node(entity_name):
@@ -60,7 +69,7 @@ class GraphQuerier:
 
     def find_relations(self, subject=None, relation=None, obj=None):
         results = []
-        for u, v, attrs in self.graph.edges(data=True):
+        for u, v, attrs in iter_edge_evidence(self.graph):
             edge_relation = attrs.get("relation", "")
             if subject and u != subject:
                 continue
@@ -74,6 +83,10 @@ class GraphQuerier:
                 "object": v,
                 "confidence": attrs.get("confidence", 0),
                 "source_text": attrs.get("source_text", ""),
+                "source_chunk": attrs.get("source_chunk", ""),
+                "doc_id": attrs.get("doc_id", ""),
+                "triple_id": attrs.get("triple_id", ""),
+                "evidence_id": attrs.get("evidence_id", ""),
             })
         return results
 
@@ -100,12 +113,7 @@ class GraphQuerier:
             return []
 
     def get_all_relation_types(self):
-        types = set()
-        for _, _, attrs in self.graph.edges(data=True):
-            relation = attrs.get("relation", "")
-            if relation:
-                types.add(relation)
-        return sorted(types)
+        return all_relation_types(self.graph)
 
     def get_all_entity_types(self):
         types = set()
@@ -127,11 +135,7 @@ class GraphQuerier:
         return counts
 
     def get_relation_count_by_type(self):
-        counts = {}
-        for _, _, attrs in self.graph.edges(data=True):
-            relation = attrs.get("relation", "")
-            counts[relation] = counts.get(relation, 0) + 1
-        return counts
+        return relation_count_by_type(self.graph)
 
     def cypher_style_export(self):
         lines = []
@@ -142,7 +146,7 @@ class GraphQuerier:
                 types = "_".join(types)
             lines.append(f"CREATE (n:{types} {{name: '{safe_name}'}})")
 
-        for u, v, attrs in self.graph.edges(data=True):
+        for u, v, attrs in iter_edge_evidence(self.graph):
             relation = attrs.get("relation", "RELATED_TO")
             safe_u = u.replace("'", "\\'")
             safe_v = v.replace("'", "\\'")

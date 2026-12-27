@@ -10,16 +10,13 @@ import json
 import glob
 import time
 import copy
-import hashlib
 import yaml
-import concurrent.futures
-import threading
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, BASE_DIR)
 
 from src.chunker import DocumentChunker
-from src.extractor import EntityExtractor, CheckpointManager
+from src.extractor import EntityExtractor
 from src.resolver import EntityResolver
 from src.graph_builder import GraphBuilder
 from src.inferencer import GraphInferencer
@@ -30,37 +27,13 @@ from src.wiki_sync import WikiSync
 from src.incremental_tracker import IncrementalTracker
 from src.vector_store import VectorStore
 from src.schema_analyzer import SchemaAnalyzer
-
-# 并发抽取时保护共享状态的锁（all_triples 累积、断点写盘、失败集合）
-_extract_lock = threading.Lock()
-
-
-def _process_one(extractor, vector_store, chunk, low_conf):
-    """单 chunk 的抽取工作单元：RAG 检索 + 三元组抽取。供线程池并发调用。"""
-    related_contexts = None
-    if vector_store:
-        related_contexts = vector_store.query(chunk["text"], k=3)
-        related_contexts = [rc for rc in related_contexts if rc["chunk"]["id"] != chunk["id"]]
-    return extractor.extract(chunk["text"], chunk["id"], related_contexts,
-                             image_path=chunk.get("image_path"), low_conf_out=low_conf)
-
-
-def _print_extract_progress(done_count, total, last_reported_pct):
-    """按 2% 档位打印并发抽取完成度（不具体到哪个 chunk）。
-
-    返回最近一次已打印的百分比档位，以避免重复打印。
-    只在完成度跨过整数 2% 档时输出一行。
-    """
-    if total <= 0:
-        return last_reported_pct
-    pct = int(done_count * 100 / total)
-    # 取整 2% 档位：2/4/6/.../100
-    bucket = (pct // 2) * 2
-    if bucket > last_reported_pct:
-        print(f"  [进度] 已完成 {done_count}/{total} chunk ({bucket}%)", flush=True)
-        return bucket
-    return last_reported_pct
-
+from src.identity import extraction_config_fingerprint
+from src.extraction_pipeline import (
+    _print_progress as _print_extract_progress,
+    run_incremental_extraction,
+)
+from src.schema_paths import resolve_schema_path
+from src.relation_model import normalize_graph_relations
 
 def _json_default(o):
     """json.dump 遇到不可序列化对象时的兜底转换。
@@ -209,40 +182,28 @@ def _log_header(log_path, args):
     print(f"# 参数:   {vars(args)}")
 
 
-def _chunk_suffix(filepath):
-    """返回 chunk 文件后缀"""
-    base = os.path.basename(filepath)
-    for ext in (".md", ".txt", ".csv", ".docx", ".xlsx", ".pptx", ".pdf",
-                ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
-        if base.endswith(ext):
-            return base[: -len(ext)] + "_chunks.json"
-    return base + "_chunks.json"
-
-
 # 抽取/prompt 发生不兼容变更时递增此版本号，强制全量重抽
 EXTRACTION_PROMPT_VERSION = "1"
 
 
-def compute_config_fingerprint():
-    """配置指纹：仅基于【抽取 prompt 版本号】(EXTRACTION_PROMPT_VERSION)。
-
-    用于诊断日志与状态记录。是否强制全量重建的实际判定已改为基于
-    IncrementalTracker 单独保存的 prompt_version 字段（见下方主流程），
-    以便：
-      - 模型/provider 切换（如 DashScope/qwen ↔ DeepSeek）【不再】触发全量
-        （它只改变“用哪个 LLM 抽”，不改变抽取口径，旧三元组可复用，应走增量）；
-      - 旧 incremental_state.json 无 prompt_version 字段时视为 None → 不触发全量，
-        本次按增量跑并落盘当前版本号（平滑迁移）；
-      - 今后仅当 prompt 版本号递增时才强制全量。
-    模型差异由解析层消歧缓存自行隔离（_disambig_cache.json 按 model 分桶）。
-
-    刻意不纳入：模型名 / provider / vision 模型；也不纳入 schema.json 内容
-    （SchemaAnalyzer 运行途中会改写它，纳入会导致每次运行后指纹必变、增量形同虚设；
-    schema 演进由“改文件重新抽取”自然覆盖）。
-    """
-    h = hashlib.sha256()
-    h.update(f"prompt={EXTRACTION_PROMPT_VERSION}".encode("utf-8"))
-    return h.hexdigest()
+def compute_config_fingerprint(chunking_config=None, llm_config=None, schema=None, rag=False):
+    """影响抽取结果的配置指纹（prompt/Schema/分块/模型/抽取参数）。"""
+    if chunking_config is None:
+        with open(os.path.join(BASE_DIR, "config", "chunking_config.yaml"), encoding="utf-8") as f:
+            chunking_config = (yaml.safe_load(f) or {}).get("chunking", {})
+    if llm_config is None:
+        with open(os.path.join(BASE_DIR, "config", "llm_config.yaml"), encoding="utf-8") as f:
+            llm_config = yaml.safe_load(f) or {}
+    if schema is None:
+        with open(resolve_schema_path(), encoding="utf-8") as f:
+            schema = json.load(f)
+    return extraction_config_fingerprint(
+        EXTRACTION_PROMPT_VERSION,
+        chunking_config=chunking_config,
+        llm_config=llm_config,
+        schema=schema,
+        extra={"rag": bool(rag)},
+    )
 
 
 def load_existing_graph():
@@ -276,6 +237,7 @@ def load_existing_graph():
                     else:
                         attrs["types"] = set()
 
+                normalize_graph_relations(G)
                 return G
             except Exception as e:
                 print(f"  Warning: Failed to load {filepath}: {e}")
@@ -364,7 +326,10 @@ def main():
         return
 
     state_path = os.path.join(triples_dir, "incremental_state.json")
-    tracker = IncrementalTracker(state_path)
+    tracker = IncrementalTracker(state_path, root=raw_dir)
+    chunker = DocumentChunker()
+    extractor = EntityExtractor()
+    current_schema = extractor.schema
 
     # 收集所有文档
     md_files = glob.glob(os.path.join(raw_dir, "**/*.md"), recursive=True)
@@ -380,7 +345,10 @@ def main():
                 + glob.glob(os.path.join(raw_dir, "**/*.webp"), recursive=True) \
                 + glob.glob(os.path.join(raw_dir, "**/*.bmp"), recursive=True) \
                 + glob.glob(os.path.join(raw_dir, "**/*.gif"), recursive=True)
-    all_files = md_files + txt_files + csv_files + docx_files + xlsx_files + pptx_files + pdf_files + image_files
+    all_files = sorted(set(
+        md_files + txt_files + csv_files + docx_files + xlsx_files
+        + pptx_files + pdf_files + image_files
+    ))
 
     if not all_files:
         print("  No documents found in data/raw/")
@@ -398,16 +366,31 @@ def main():
     # 模型差异由解析层消歧缓存自行隔离（_disambig_cache.json 按 model 分桶）。
     # 迁移兼容：旧 incremental_state.json 无 prompt_version 字段 → stored_pv 为 None
     # → 不触发全量，本次按增量跑（复用既有三元组），随后落盘当前版本号。
-    current_fp = compute_config_fingerprint()
+    current_fp = compute_config_fingerprint(
+        chunking_config=chunker.config,
+        llm_config=extractor.llm_config,
+        schema=current_schema,
+        rag=args.rag,
+    )
     stored_fp = tracker.get_config_fingerprint()
     current_pv = EXTRACTION_PROMPT_VERSION
     stored_pv = tracker.get_prompt_version()
-    config_changed = (stored_pv is not None) and (not tracker.is_first_run()) and stored_pv != current_pv
-    print(f"# [config] prompt_version={current_pv} stored={stored_pv} config_changed={config_changed}")
+    if tracker.was_migrated:
+        # v1 状态没有新指纹语义，先按 prompt 版本迁移；本次成功后写入新指纹。
+        config_changed = (stored_pv is not None and not tracker.is_first_run()
+                          and stored_pv != current_pv)
+    else:
+        config_changed = (stored_fp is not None and not tracker.is_first_run()
+                          and stored_fp != current_fp)
+    print(
+        f"# [config] prompt_version={current_pv} stored={stored_pv} "
+        f"fingerprint={current_fp[:12]} stored={str(stored_fp)[:12]} "
+        f"config_changed={config_changed}"
+    )
 
     if args.full or tracker.is_first_run() or config_changed:
         if config_changed and not args.full and not tracker.is_first_run():
-            print("\n>>> 抽取 prompt 版本已变更，放弃增量、强制全量重建")
+            print("\n>>> 抽取配置指纹已变更（prompt/Schema/分块/模型/抽取参数），放弃增量、强制全量重建")
         print("\n>>> 全量模式：处理所有文档")
         files_to_process = all_files
         incremental_mode = False
@@ -420,8 +403,8 @@ def main():
             print(f"  [+新增] {os.path.basename(fp)}")
         for fp in modified_files:
             print(f"  [~修改] {os.path.basename(fp)}")
-        for abs_fp in deleted_files:
-            print(f"  [-删除] {os.path.basename(tracker.state['files'][abs_fp]['path'])}")
+        for rec in deleted_files:
+            print(f"  [-删除] {rec.get('path', rec.get('doc_id', ''))}")
         if unchanged_files:
             print(f"  [=不变] {len(unchanged_files)} 个文件")
 
@@ -475,6 +458,7 @@ def main():
             print(f"    本次 LLM 调用：0 次。如需强制重建，请加 --full 或 --rebuild。")
             if tracker.get_config_fingerprint() != current_fp:
                 tracker.set_config_fingerprint(current_fp)
+                tracker.set_prompt_version(current_pv)
                 tracker.save()
             print(f"{'=' * 60}")
             return
@@ -525,7 +509,12 @@ def main():
 
 
     # ---- Schema 分析（可选）----
-    should_analyze = (args.schema_update or (not incremental_mode and not args.wiki_only) or (incremental_mode and files_to_process)) and not args.no_schema
+    schema_changed = False
+    should_analyze = (
+        args.schema_update
+        or (not incremental_mode and not args.wiki_only)
+        or (incremental_mode and files_to_process)
+    ) and not args.no_schema
     if should_analyze and not args.wiki_only:
         if args.yes or input("\n? 是否根据文档内容分析并优化 schema.json? [Y/n] ").strip().lower() in ("", "y", "yes"):
             print("\n[Schema Analysis] Analyzing documents for schema optimization...")
@@ -536,224 +525,78 @@ def main():
             if has_changes:
                 if args.yes or input("  是否应用以上更改到 schema.json? [Y/n] ").strip().lower() in ("", "y", "yes"):
                     analyzer.update_schema(new_schema)
+                    schema_changed = True
+                    current_schema = new_schema
                     print("  Schema 已更新，将使用新 schema 进行后续抽取")
                 else:
                     print("  Schema 未更改")
             else:
                 print("  当前 schema 已足够覆盖文档内容")
 
-    # ---- Step 1: Chunking ----
+    if schema_changed:
+        extractor = EntityExtractor()
+        current_schema = extractor.schema
+        current_fp = compute_config_fingerprint(
+            chunking_config=chunker.config,
+            llm_config=extractor.llm_config,
+            schema=current_schema,
+            rag=args.rag,
+        )
+        if incremental_mode and not tracker.is_first_run():
+            print("\n>>> Schema 已变化，旧三元组不可复用，转为全量重建")
+            incremental_mode = False
+            files_to_process = all_files
+
+    # ---- Step 1/2: Chunking + Extraction ----
     print("\n[1/9] Chunking documents...")
-    chunker = DocumentChunker()
-    new_chunks = []
+    print("\n[2/9] Extracting entity-relation triples...")
+    low_conf = []
 
-    total_files = len(files_to_process)
-    skipped_files = 0
-    for fi, filepath in enumerate(files_to_process, 1):
-        print(f"  Chunking file {fi}/{total_files}: {os.path.basename(filepath)}", flush=True)
-        try:
-            chunks = chunker.chunk_file(filepath)
-        except Exception as e:
-            print(f"  [SKIP] 分块失败，跳过该文件: {os.path.basename(filepath)} ({type(e).__name__}: {e})", flush=True)
-            skipped_files += 1
-            continue
-        if not chunks:
-            # 不支持的格式（chunk_file 已打印 SKIP）或空内容，不写入、不计入
-            skipped_files += 1
-            continue
-        new_chunks.extend(chunks)
-
-        chunk_path = os.path.join(chunks_dir, _chunk_suffix(filepath))
-        _atomic_write_json(chunk_path, chunks, indent=2)
-    if skipped_files:
-        print(f"  [跳过] {skipped_files} 个文件（不支持的格式或读取失败），已安全跳过", flush=True)
-
-    # 增量模式核心原则：new_chunks 只装“新增/修改”文件的 chunk，
-    # 即真正需要 LLM 抽取的部分。
-    # 不再把未变更文件的旧 chunk 重新塞回 new_chunks——
-    # 旧逻辑会重新加载全部旧 chunk 并再次走 LLM 抽取，
-    # 导致无谓重抽与重复三元组，违背“增量只跑变化”的设计原则。
-    # 未变更文件的三元组已存在于 all_triples.json，直接复用即可。
-    print(f"  Total chunks (to extract): {len(new_chunks)}")
-
-    # ---- RAG: 构建向量索引（可选）----
-    vector_store = None
-    if args.rag and new_chunks:
+    def _prepare_vector_store(new_chunks):
+        if not args.rag or not new_chunks:
+            print("\n[RAG] No chunks to index, skipping vector store")
+            return None
         from src.vector_store import VectorStore
         vs_path = os.path.join(BASE_DIR, "data", "chunks", "vector_index.json")
-        vector_store = VectorStore.load(vs_path)
-        if vector_store.needs_rebuild(new_chunks):
+        store = VectorStore.load(vs_path)
+        if store.needs_rebuild(new_chunks):
             print("\n[RAG] Building vector index for chunk semantic search...")
-            vector_store = VectorStore()
-            vector_store.build_index(new_chunks)
-            vector_store.save(vs_path)
+            store = VectorStore()
+            store.build_index(new_chunks)
+            store.save(vs_path)
             print(f"  [RAG] Vector index saved ({len(new_chunks)} chunks)")
         else:
-            print(f"\n[RAG] Using cached vector index ({len(vector_store.chunks)} chunks)")
-            vector_store.chunks = new_chunks
-    elif args.rag:
-        print("\n[RAG] No chunks to index, skipping vector store")
+            print(f"\n[RAG] Using cached vector index ({len(store.chunks)} chunks)")
+            store.chunks = new_chunks
+        return store
 
-    # ---- Step 2: Extract triples ----
-    print("\n[2/9] Extracting entity-relation triples...")
-
-    all_triples = []
-    low_conf = []  # 低置信三元组：不再静默丢弃，单独导出供人工复核
-    checkpoint = None          # 断点管理器（跨运行续跑；只有整轮成功才清空）
-    failed_chunk_ids = set()   # 本次抽取报错的 chunk，注册增量状态时要跳过
-
-    if incremental_mode and not args.full and not tracker.is_first_run():
-        existing_path = os.path.join(triples_dir, "all_triples.json")
-        if os.path.exists(existing_path):
-            with open(existing_path, "r", encoding="utf-8") as f:
-                all_triples = json.load(f)
-            print(f"  Loaded {len(all_triples)} existing triples")
-
-        # 删除已删除文件对应的三元组
-        for abs_fp in deleted_files:
-            indices = tracker.get_deleted_triple_indices(abs_fp)
-            if indices:
-                for idx in sorted(indices, reverse=True):
-                    if 0 <= idx < len(all_triples):
-                        all_triples.pop(idx)
-                print(f"  Removed {len(indices)} triples from deleted file")
-            tracker.unregister_file(abs_fp)
-
-        # 删除被修改文件的旧三元组
+    removed_doc_ids = {rec["doc_id"] for rec in deleted_files}
+    if incremental_mode:
         for filepath in modified_files:
-            abs_fp = os.path.abspath(filepath)
-            indices = tracker.get_deleted_triple_indices(abs_fp)
-            if indices:
-                for idx in sorted(indices, reverse=True):
-                    if 0 <= idx < len(all_triples):
-                        all_triples.pop(idx)
-                print(f"  Removed {len(indices)} old triples from modified file")
-            tracker.unregister_file(abs_fp)
+            removed_doc_ids.add(tracker.doc_id_for(filepath))
 
-        # 仅对新 chunks 做 LLM 抽取（断点续跑）
-        if new_chunks:
-            checkpoint_path = os.path.join(triples_dir, "extraction_checkpoint.json")
-            checkpoint = CheckpointManager(checkpoint_path)
-            if checkpoint.exists():
-                done_count = checkpoint.get_done_count()
-                print(f"  Found checkpoint: {done_count}/{len(new_chunks)} chunks done, resuming...")
-            checkpoint.init_run(len(new_chunks))
-
-            extractor = EntityExtractor()
-            concurrency = int(extractor.llm_config.get("extraction", {}).get("concurrency", 1))
-            todo = [c for c in new_chunks if not checkpoint.is_done(c["id"])]
-            # 续跑：把已完成 chunk 的已存三元组重新注入，避免静默丢失。
-            # 幂等去重：增量模式下 all_triples 已从 all_triples.json 加载（588-593），
-            # 上次中断的位置可能不同——若整轮曾落盘成功则该 chunk 三元组已含于加载数据，
-            # 直接 extend 会造成重复注入（重复边 + file_triple_indices 索引错位）。
-            # 因此先移除 old triples（按 source_chunk == chunk id 精确匹配），再注入，
-            # 保证任意断点位置多次重跑都不会产生重复。
-            done_chunk_ids = {c["id"] for c in new_chunks if checkpoint.is_done(c["id"])}
-            if done_chunk_ids:
-                all_triples[:] = [
-                    t for t in all_triples
-                    if t.get("source_chunk") not in done_chunk_ids
-                ]
-                for c in new_chunks:
-                    if checkpoint.is_done(c["id"]):
-                        stored = checkpoint.data.get("processed", {}).get(c["id"], [])
-                        all_triples.extend(stored)
-
-            if not todo:
-                print(f"  All {len(new_chunks)} chunks already done, skipping extraction")
-            elif concurrency <= 1:
-                for i, chunk in enumerate(todo):
-                    print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
-                    try:
-                        triples = _process_one(extractor, vector_store, chunk, low_conf)
-                        with _extract_lock:
-                            all_triples.extend(triples)
-                            checkpoint.add_result(chunk["id"], triples)
-                    except Exception as e:
-                        print(f"  ERROR on chunk {chunk['id']}: {e}")
-                        with _extract_lock:
-                            failed_chunk_ids.add(chunk["id"])
-            else:
-                print(f"  Extracting {len(todo)}/{len(new_chunks)} chunks (concurrency={concurrency})...")
-                done_count = 0
-                last_reported_pct = 0
-                with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
-                    fut_map = {ex.submit(_process_one, extractor, vector_store, c, low_conf): c for c in todo}
-                    for fut in concurrent.futures.as_completed(fut_map):
-                        chunk = fut_map[fut]
-                        try:
-                            triples = fut.result()
-                            with _extract_lock:
-                                all_triples.extend(triples)
-                                checkpoint.add_result(chunk["id"], triples)
-                        except Exception as e:
-                            print(f"  ERROR on chunk {chunk['id']}: {e}")
-                            with _extract_lock:
-                                failed_chunk_ids.add(chunk["id"])
-                        done_count += 1
-                        last_reported_pct = _print_extract_progress(
-                            done_count, len(todo), last_reported_pct
-                        )
-            print(f"  Incremental extraction finished (see checkpoint for done count)")
-        else:
-            print("  No new chunks to extract")
-            print(f"  ✓ 无新增/修改文件，直接复用 {len(all_triples)} 条已有三元组，跳过抽取（本次 0 次 LLM 调用）")
-    else:
-        checkpoint_path = os.path.join(triples_dir, "extraction_checkpoint.json")
-        checkpoint = CheckpointManager(checkpoint_path)
-        if checkpoint.exists():
-            done_count = checkpoint.get_done_count()
-            print(f"  Found checkpoint: {done_count}/{len(new_chunks)} chunks done, resuming...")
-        checkpoint.init_run(len(new_chunks))
-
-        extractor = EntityExtractor()
-        concurrency = int(extractor.llm_config.get("extraction", {}).get("concurrency", 1))
-        todo = [c for c in new_chunks if not checkpoint.is_done(c["id"])]
-        # 续跑：把已完成 chunk 的已存三元组重新注入，避免静默丢失
-        for c in new_chunks:
-            if checkpoint.is_done(c["id"]):
-                stored = checkpoint.data.get("processed", {}).get(c["id"], [])
-                all_triples.extend(stored)
-
-        if not todo:
-            print(f"  All {len(new_chunks)} chunks already done, skipping extraction")
-        elif concurrency <= 1:
-            for i, chunk in enumerate(todo):
-                print(f"  Extracting chunk {i+1}/{len(new_chunks)}: {chunk['id']}")
-                try:
-                    triples = _process_one(extractor, vector_store, chunk, low_conf)
-                    with _extract_lock:
-                        all_triples.extend(triples)
-                        checkpoint.add_result(chunk["id"], triples)
-                except Exception as e:
-                    print(f"  ERROR on chunk {chunk['id']}: {e}")
-                    with _extract_lock:
-                        failed_chunk_ids.add(chunk["id"])
-        else:
-            print(f"  Extracting {len(todo)}/{len(new_chunks)} chunks (concurrency={concurrency})...")
-            done_count = 0
-            last_reported_pct = 0
-            with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as ex:
-                fut_map = {ex.submit(_process_one, extractor, vector_store, c, low_conf): c for c in todo}
-                for fut in concurrent.futures.as_completed(fut_map):
-                    chunk = fut_map[fut]
-                    try:
-                        triples = fut.result()
-                        with _extract_lock:
-                            all_triples.extend(triples)
-                            checkpoint.add_result(chunk["id"], triples)
-                    except Exception as e:
-                        print(f"  ERROR on chunk {chunk['id']}: {e}")
-                        with _extract_lock:
-                            failed_chunk_ids.add(chunk["id"])
-                    done_count += 1
-                    last_reported_pct = _print_extract_progress(
-                        done_count, len(todo), last_reported_pct
-                    )
-        print(f"  Extraction finished (see checkpoint for done count)")
-        # 注意：此处【不】调用 checkpoint.clear()，
-        # 以便 LLM 连接中断后，断点文件保留、下次运行可从中断处续跑。
-        # 仅当整轮管线成功完成后，才在文末统一清空。
+    concurrency = int(extractor.llm_config.get("extraction", {}).get("concurrency", 1))
+    extraction_result = run_incremental_extraction(
+        tracker=tracker,
+        chunker=chunker,
+        extractor=extractor,
+        files_to_process=files_to_process,
+        chunks_dir=chunks_dir,
+        triples_dir=triples_dir,
+        config_fingerprint=current_fp,
+        full_rebuild=not incremental_mode,
+        removed_doc_ids=removed_doc_ids,
+        write_json=_atomic_write_json,
+        vector_store_factory=_prepare_vector_store if args.rag else None,
+        concurrency=concurrency,
+        low_conf=low_conf,
+    )
+    all_triples = extraction_result["triples"]
+    failed_chunk_ids = extraction_result["failed_chunk_ids"]
+    checkpoint = extraction_result["checkpoint"]
+    if extraction_result["skipped_doc_ids"]:
+        print(f"  [跳过] {len(extraction_result['skipped_doc_ids'])} 个文件（格式不支持、空内容或读取失败）")
+    print(f"  Total chunks: {len(extraction_result['chunks'])}")
 
     # 保存全量三元组（原子写 + 瞬时锁重试，防止 Defender 等短暂锁文件导致崩溃）
     triples_output = os.path.join(triples_dir, "all_triples.json")
@@ -851,44 +694,19 @@ def main():
         else:
             print("  No wiki changes to apply")
 
-    # ---- 更新增量状态 ----
-    chunk_to_file = {}
-    for chunk in new_chunks:
-        chunk_to_file[chunk["id"]] = chunk.get("source", "")
-
-    file_triple_indices = {}
-    for idx, t in enumerate(all_triples):
-        src_chunk = t.get("source_chunk", "")
-        src_file = chunk_to_file.get(src_chunk, "")
-        if src_file:
-            file_triple_indices.setdefault(src_file, []).append(idx)
-
-    # 本次抽取报错的 chunk 所属文件，不要标记为“已完成”，
-    # 下次运行会因哈希未变而进入 unchanged / 因无记录而重新抽取，从而重试。
-    failed_files = {
-        c.get("source", "")
-        for c in new_chunks
-        if c["id"] in failed_chunk_ids
-    }
-
-    target_files = all_files if not incremental_mode else files_to_process
-    for filepath in target_files:
-        if os.path.basename(filepath) in failed_files:
-            print(f"  [跳过注册] {os.path.basename(filepath)} — 本次抽取失败，保留待重试")
-            continue
-        file_chunks = [c for c in new_chunks if c.get("source") == os.path.basename(filepath)]
-        chunk_ids = [c["id"] for c in file_chunks]
-        triple_indices = file_triple_indices.get(os.path.basename(filepath), [])
-        tracker.register_file(filepath, chunk_ids, triple_indices)
-
+    # 文档注册已由抽取层按 doc_id/triple_id 完成；这里只提交配置元数据。
     tracker.set_config_fingerprint(current_fp)
     if tracker.get_prompt_version() != current_pv:
         tracker.set_prompt_version(current_pv)
     tracker.save()
 
-    # 整轮管线成功完成，清空断点（失败时不会走到这里，断点保留供续跑）
+    # 整轮管线成功且没有失败 chunk 时才清空断点；否则失败/部分成功的
+    # chunk 结果仍可安全续跑（抽取层按稳定身份去重，不会重复追加）。
     if checkpoint is not None:
-        checkpoint.clear()
+        if failed_chunk_ids:
+            print(f"  [checkpoint] {len(failed_chunk_ids)} 个 chunk 失败，保留断点供重试")
+        else:
+            checkpoint.clear()
     mode_label = "增量" if incremental_mode else "全量"
     print(f"\n  [{mode_label}模式] 增量状态已保存")
 

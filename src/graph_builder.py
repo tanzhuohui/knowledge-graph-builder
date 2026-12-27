@@ -6,6 +6,13 @@ import tempfile
 import time
 import random
 
+from src.relation_model import (
+    add_evidence,
+    derive_primary_edge,
+    get_edge_evidence,
+    normalize_graph_relations,
+)
+
 
 def _safe_write_nx(write_fn, filepath, label):
     """抗锁写盘：先写同目录临时文件，再 os.replace 原子落盘。
@@ -70,43 +77,16 @@ class GraphBuilder:
                 "confidence": triple.get("confidence", 0.0),
                 "source_text": triple.get("source_text", ""),
                 "source_chunk": triple.get("source_chunk", ""),
+                "doc_id": triple.get("doc_id", ""),
+                "triple_id": triple.get("triple_id", ""),
+                "origin": triple.get("origin", "extraction"),
             }
-
-            if not self.graph.has_edge(subject, obj):
-                self.graph.add_edge(subject, obj, relations=[rel_entry])
-                self._update_primary_edge(subject, obj)
-            else:
-                new_conf = rel_entry["confidence"]
-                existing_conf = self.graph.edges[subject, obj].get("confidence", 0)
-                if new_conf > existing_conf:
-                    self.graph.edges[subject, obj].update({
-                        "relation": relation,
-                        "confidence": new_conf,
-                        "source_text": rel_entry["source_text"],
-                        "source_chunk": rel_entry["source_chunk"],
-                    })
-                relations = self.graph.edges[subject, obj].setdefault("relations", [])
-                existing_names = {r["relation"] for r in relations}
-                if relation not in existing_names:
-                    relations.append(rel_entry)
-                else:
-                    for r in relations:
-                        if r["relation"] == relation and new_conf > r["confidence"]:
-                            r.update(rel_entry)
-                self.graph.edges[subject, obj]["relations"] = relations
+            add_evidence(self.graph, subject, obj, rel_entry)
 
     def _update_primary_edge(self, subject, obj):
-        """Set primary edge fields from the highest-confidence relation"""
-        relations = self.graph.edges[subject, obj].get("relations", [])
-        if not relations:
-            return
-        best = max(relations, key=lambda r: r["confidence"])
-        self.graph.edges[subject, obj].update({
-            "relation": best["relation"],
-            "confidence": best["confidence"],
-            "source_text": best["source_text"],
-            "source_chunk": best["source_chunk"],
-        })
+        """兼容入口：由完整证据列表派生顶层主字段。"""
+        edge = self.graph.edges[subject, obj]
+        derive_primary_edge(edge, get_edge_evidence(edge))
 
     def add_node_attrs(self, entity_name, entity_type):
         if self.graph.has_node(entity_name):
@@ -131,13 +111,14 @@ class GraphBuilder:
             "edges": self.graph.number_of_edges(),
             "density": round(nx.density(self.graph), 4),
             "total_relations": sum(
-                len(self.graph.edges[u, v].get("relations", [{}]))
+                len(get_edge_evidence(self.graph.edges[u, v]))
                 for u, v in self.graph.edges()
             ),
         }
 
     def save_graphml(self, filepath):
         g = copy.deepcopy(self.graph)
+        normalize_graph_relations(g)
         for node, attrs in g.nodes(data=True):
             if "types" in attrs and isinstance(attrs["types"], (set, list)):
                 attrs["types"] = ", ".join(sorted(list(attrs["types"])))
@@ -156,6 +137,7 @@ class GraphBuilder:
 
     def save_gexf(self, filepath):
         g = copy.deepcopy(self.graph)
+        normalize_graph_relations(g)
         for node, attrs in g.nodes(data=True):
             if "types" in attrs and isinstance(attrs["types"], (set, list)):
                 attrs["types"] = ", ".join(sorted(list(attrs["types"])))

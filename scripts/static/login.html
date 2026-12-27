@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Knowledge Graph - 登录</title>
+<link rel="stylesheet" href="/static/login.css">
+</head>
+<body>
+<div class="box">
+  <h1>Knowledge Graph Web UI</h1>
+  <p>请输入启动时通过 <code>--token</code> 设置的访问令牌。令牌仅通过请求体提交，不会放入 URL 或访问日志。</p>
+  <input id="token" type="password" placeholder="访问令牌" autocomplete="current-password" autofocus>
+  <button id="login-btn" onclick="login()">登录</button>
+  <div id="msg"></div>
+</div>
+<script src="/static/login.js"></script>
+</body>
+</html>

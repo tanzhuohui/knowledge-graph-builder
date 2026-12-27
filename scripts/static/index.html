@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Knowledge Graph Viewer</title>
+<script src="https://d3js.org/d3.v7.min.js"></script>
+<!-- P3: WebGL 全量渲染库（本地 vendor，避免 CDN 依赖） -->
+<script src="/vendor/graphology.umd.min.js"></script>
+<script src="/vendor/sigma.min.js"></script>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="app">
+  <div class="sidebar">
+    <h2>🔍 实体搜索</h2>
+    <div class="search-box"><input id="search" placeholder="搜索实体..." oninput="debounceSearch()"></div>
+    <div id="type-filter" style="padding:4px 16px 8px">
+      <select onchange="loadEntities(1)" style="width:100%;padding:6px 8px;border:1px solid #ddd;border-radius:4px;font-size:12px">
+        <option value="">所有类型</option>
+      </select>
+    </div>
+    <div id="pagination" style="padding:4px 16px 8px;display:flex;gap:4px;font-size:12px"></div>
+    <div class="entity-list" id="entity-list"><div class="loading">加载中...</div></div>
+  </div>
+  <div class="main">
+    <div class="tabs">
+      <div class="tab active" onclick="switchTab('dashboard',this)">📊 概览</div>
+      <div class="tab" onclick="switchTab('detail',this)">📄 详情 / 编辑</div>
+      <div class="tab" onclick="switchTab('graph',this)">🔗 图谱</div>
+      <div class="tab" onclick="switchTab('webgl',this)">🌐 WebGL 全量</div>
+      <div class="tab" onclick="switchTab('rag',this)">🔎 混合搜索</div>
+    </div>
+    <div class="content">
+      <div id="dashboard" class="dashboard active"></div>
+      <div id="detail" class="detail"><div class="loading">选择一个实体查看详情</div></div>
+      <div id="graph" class="graph-viz">
+        <div id="graph-controls" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 12px;background:#fff;border-bottom:1px solid #ddd;font-size:12px">
+          <label>视图
+            <select id="g-view-mode" onchange="onViewModeChange()">
+              <option value="global">全局</option>
+              <option value="local">局部(ego)</option>
+            </select>
+          </label>
+          <label>跳数
+            <select id="g-hops" onchange="if(document.getElementById('g-view-mode').value==='local') drawGraph(false)">
+              <option value="1">1 跳</option>
+              <option value="2" selected>2 跳</option>
+              <option value="3">3 跳</option>
+            </select>
+          </label>
+          <label>中心: <span id="g-center-name" style="color:#4a90d9;font-weight:600">—</span></label>
+          <label>着色
+            <select id="g-color-mode" onchange="drawGraph(false)">
+              <option value="type">按类型</option>
+              <option value="community">按社区</option>
+            </select>
+          </label>
+          <label>布局
+            <select id="g-layout" onchange="drawGraph(false)">
+              <option value="force" selected>力导向</option>
+              <option value="circle">圆形</option>
+              <option value="radial">径向(中心/hub)</option>
+              <option value="grid">网格</option>
+              <option value="tree">层级树</option>
+            </select>
+          </label>
+          <label>类型
+            <select id="g-type-filter" onchange="drawGraph(false)"><option value="">所有类型</option></select>
+          </label>
+          <label>社区
+            <select id="g-comm-filter" onchange="drawGraph(false)"><option value="">所有社区</option></select>
+          </label>
+          <label>关系
+            <select id="g-rel-filter" onchange="drawGraph(false)"><option value="">所有关系</option></select>
+          </label>
+          <label>最小度数 <span id="g-deg-val">0</span>
+            <input id="g-min-degree" type="range" min="0" value="0" oninput="document.getElementById('g-deg-val').textContent=this.value" onchange="drawGraph(false)" style="vertical-align:middle">
+          </label>
+          <label><input type="checkbox" id="g-edge-labels" onchange="drawGraph(false)"> 边标签</label>
+          <label><input type="checkbox" id="g-edge-weight" checked onchange="drawGraph(false)"> 边宽∝置信</label>
+          <button class="edit-btn" onclick="drawGraph(false)">重绘</button>
+        </div>
+        <div id="graph-canvas"></div>
+      </div>
+      <div id="webgl" class="graph-viz" style="position:relative">
+        <div id="webgl-controls" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:8px 12px;background:#fff;border-bottom:1px solid #ddd;font-size:12px">
+          <button class="edit-btn" id="wg-run" onclick="wgToggle()">▶ 运行布局</button>
+          <button class="edit-btn" onclick="wgFit()">适配视图</button>
+          <label>布局
+            <select id="wg-layout" onchange="wgApplyLayout()">
+              <option value="force" selected>力导向</option>
+              <option value="circle">圆形</option>
+              <option value="concentric">同心圆</option>
+              <option value="radial">径向(中心/hub)</option>
+              <option value="grid">网格</option>
+              <option value="tree">层级树</option>
+              <option value="random">随机</option>
+            </select>
+          </label>
+          <button class="edit-btn" title="整体扩张（视图放大）" onclick="wgZoom(1.2)">扩张</button>
+          <button class="edit-btn" title="整体收缩（视图缩小）" onclick="wgZoom(1/1.2)">收缩</button>
+          <button class="edit-btn" title="绕中心旋转 15°" onclick="wgRotate(15)">旋转</button>
+          <label>着色
+            <select id="wg-color-mode" onchange="wgRecolor(false)">
+              <option value="community">按社区</option>
+              <option value="type">按类型</option>
+            </select>
+          </label>
+          <label>最小度数 <span id="wg-deg-val">0</span>
+            <input id="wg-min-degree" type="range" min="0" value="0" oninput="document.getElementById('wg-deg-val').textContent=this.value" onchange="wgApplyFilter()" style="vertical-align:middle">
+          </label>
+          <input id="wg-search" type="text" placeholder="查找实体并居中" style="width:200px" onkeydown="if(event.key==='Enter')wgSearch()">
+          <button class="edit-btn" onclick="wgSearch()">定位</button>
+          <button class="edit-btn" onclick="wgReload()">重载</button>
+          <span id="wg-status" style="color:#888"></span>
+        </div>
+        <div id="webgl-canvas" style="position:relative;width:100%;height:calc(100vh - 110px);background:#0b1021"></div>
+        <div id="webgl-error" style="display:none;position:absolute;top:96px;left:12px;right:12px;z-index:60;background:rgba(192,57,43,0.12);border:1px solid #c0392b;border-radius:6px;padding:12px 16px;color:#c0392b;font-size:13px"></div>
+      </div>
+      <div id="rag" class="detail"></div>
+    </div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>

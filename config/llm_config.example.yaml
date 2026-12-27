@@ -1,0 +1,32 @@
+# LLM 连接配置模板（可提交，不含真实密钥）
+# 使用方法：
+#   cp config/llm_config.example.yaml config/llm_config.yaml
+# 然后把下面的 YOUR_* 占位符换成真实值。
+# config/llm_config.yaml 已加入 .gitignore，请勿强制添加到 Git。
+llm:
+  # ollama 走原生 API；其他值一律按 OpenAI 兼容端点处理。
+  provider: "openai"
+  model: "YOUR_MODEL_NAME"
+  base_url: "https://your-llm-endpoint.example/v1"
+  api_key: "YOUR_API_KEY"
+  temperature: 0
+  timeout: 600
+  max_tokens: 4096
+  disambig_chunk_size: 24
+
+  # 可选：视觉抽取端点；不填则回退到主端点与 api_key。
+  vision_model: "YOUR_VISION_MODEL"
+  vision_base_url: "https://your-vision-endpoint.example/v1"
+  vision_api_key: "YOUR_VISION_API_KEY"
+
+  # 可选：向量检索端点；未配置 api_key 时依次回退到 vision_api_key、api_key。
+  embedding:
+    model: "YOUR_EMBEDDING_MODEL"
+    base_url: "https://your-embedding-endpoint.example/v1"
+    # api_key: "YOUR_EMBEDDING_API_KEY"
+
+extraction:
+  confidence_threshold: 0.7
+  max_retries: 3
+  batch_size: 10
+  concurrency: 1

@@ -1,6 +1,8 @@
 import networkx as nx
 from collections import defaultdict
 
+from src.relation_model import get_edge_evidence
+
 
 class GraphInferencer:
     def __init__(self, graph):
@@ -28,32 +30,35 @@ class GraphInferencer:
 
     def find_transitive_relations(self):
         """Find transitive (2-hop) relations: A --R1--> B --R2--> C  implies  A --R1_VIA_R2--> C."""
-        inferred = []
-        seen = set()
+        inferred = {}
         for u, v in self.graph.edges():
-            edge_uv = self.graph.edges[u, v]
-            conf_uv = edge_uv.get("confidence", 0.5)
-            rel_uv = edge_uv.get("relation", "RELATED_TO")
+            evidence_uv = get_edge_evidence(self.graph.edges[u, v])
             for w in self.graph.successors(v):
                 if w == u or self.graph.has_edge(u, w):
                     continue
-                key = (u, w)
-                if key in seen:
-                    continue
-                seen.add(key)
-                edge_vw = self.graph.edges[v, w]
-                conf_vw = edge_vw.get("confidence", 0.5)
-                rel_vw = edge_vw.get("relation", "RELATED_TO")
-                relation = f"{rel_uv}_VIA_{rel_vw}"
-                confidence = round(min(conf_uv, conf_vw) * 0.8, 3)
-                inferred.append({
-                    "subject": u,
-                    "relation": relation,
-                    "object": w,
-                    "confidence": confidence,
-                    "source": "transitive_inference",
-                })
-        return inferred
+                evidence_vw = get_edge_evidence(self.graph.edges[v, w])
+                for rel_uv in evidence_uv:
+                    for rel_vw in evidence_vw:
+                        relation = f"{rel_uv['relation']}_VIA_{rel_vw['relation']}"
+                        key = (u, relation, w)
+                        confidence = round(min(
+                            rel_uv.get("confidence", 0.5),
+                            rel_vw.get("confidence", 0.5),
+                        ) * 0.8, 3)
+                        item = {
+                            "subject": u,
+                            "relation": relation,
+                            "object": w,
+                            "confidence": confidence,
+                            "source": "transitive_inference",
+                            "source_evidence": [
+                                rel_uv.get("evidence_id", ""),
+                                rel_vw.get("evidence_id", ""),
+                            ],
+                        }
+                        if key not in inferred or confidence > inferred[key]["confidence"]:
+                            inferred[key] = item
+        return list(inferred.values())
 
     def compute_centrality(self):
         try:

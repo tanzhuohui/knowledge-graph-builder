@@ -5,6 +5,8 @@ import requests
 import time
 import re
 
+from src.schema_paths import resolve_schema_path
+
 
 class SchemaAnalyzer:
     def __init__(self, schema_path=None, llm_config_path=None):
@@ -25,7 +27,8 @@ class SchemaAnalyzer:
             return yaml.safe_load(f)
 
     def _load_schema(self):
-        with open(self.schema_path, "r", encoding="utf-8") as f:
+        # 本地 schema.json 可能尚未生成（新克隆）；只读取模板，首个更新才落盘。
+        with open(resolve_schema_path(self.schema_path), "r", encoding="utf-8") as f:
             return json.load(f)
 
     def _read_file_samples(self, file_paths, max_chars=3000):

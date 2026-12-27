@@ -170,6 +170,22 @@ def call_embedding_api(texts, llm_config, batch_size=128):
 
 # ---------- VectorStore ----------
 
+def embedding_signature(llm_config):
+    """索引所用 embedding 端点/模型指纹（不包含密钥）。"""
+    if not llm_config:
+        return None
+    llm = llm_config.get("llm", {}) or {}
+    emb = llm.get("embedding", {}) or {}
+    base_url = (emb.get("base_url") or llm.get("base_url", "")).rstrip("/")
+    payload = {
+        "provider": llm.get("provider", ""),
+        "base_url": base_url,
+        "main_model": llm.get("model", ""),
+        "embedding_model": emb.get("model", "text-embedding-v3"),
+    }
+    return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
 class VectorStore:
     """文档分块的向量索引"""
 
@@ -181,6 +197,7 @@ class VectorStore:
         self._tfidf_idf = None
         self.index_path = None
         self.backend = None  # "api" | "tfidf" | "tfidf-fallback"
+        self._embedding_signature = None
 
     @property
     def use_api(self):
@@ -204,8 +221,10 @@ class VectorStore:
 
         if not texts:
             self.vectors = np.zeros((0, 1))
+            self.backend = "tfidf"
             return
 
+        self._embedding_signature = embedding_signature(self.llm_config)
         if self.use_api:
             last_err = None
             for attempt in range(1, EMBED_MAX_RETRIES + 1):
@@ -230,7 +249,8 @@ class VectorStore:
             self.backend = "tfidf-fallback"
 
         # TF-IDF fallback
-        self.backend = self.backend or "tfidf"
+        if self.backend != "tfidf-fallback":
+            self.backend = "tfidf"
         print(f"  Building TF-IDF vectors for {len(chunks)} chunks...")
         self.vectors, self._tfidf_vocab, self._tfidf_idf = compute_tfidf_vectors(texts)
         print(f"  TF-IDF dim: {self.vectors.shape[1]}")
@@ -238,13 +258,22 @@ class VectorStore:
 
     def _query_vector(self, text):
         """将查询文本转为与索引相同维度的向量"""
-        # 索引为 API 语义向量时，查询也必须用同一 embedding 端点生成向量
-        if (self.use_api or self.backend == "api") and self.llm_config:
+        # 查询模式必须与实际索引后端一致，而不是看当前配置“是否支持 API”。
+        if self.backend == "api":
+            if not self.llm_config:
+                raise RuntimeError("该索引由 API embedding 构建，查询时必须提供 llm_config")
+            current_sig = embedding_signature(self.llm_config)
+            if (self._embedding_signature is not None
+                    and current_sig != self._embedding_signature):
+                raise RuntimeError("embedding 配置与索引构建时不一致，请重建向量索引")
             return call_embedding_api([text], self.llm_config)
 
-        # TF-IDF: 使用已存储的词汇表和 idf 构建查询向量
+        if self.backend not in ("tfidf", "tfidf-fallback"):
+            raise RuntimeError(f"未知的向量索引后端: {self.backend}")
+
+        # TF-IDF / tfidf-fallback: 始终使用索引内保存的词汇表和 idf。
         if self._tfidf_vocab is None or self._tfidf_idf is None:
-            return np.zeros((1, self.vectors.shape[1]))
+            raise RuntimeError("TF-IDF 索引缺少 vocab/idf，请重建向量索引")
 
         tokens = tokenize(text)
         tf = Counter(tokens)
@@ -259,6 +288,8 @@ class VectorStore:
     def query(self, text, k=5):
         """查询与 text 最相似的 k 个 chunk"""
         if len(self.chunks) == 0 or self.vectors is None:
+            return []
+        if k <= 0:
             return []
 
         qv = self._query_vector(text)
@@ -293,6 +324,7 @@ class VectorStore:
             "idf": {w: float(v) for w, v in (self._tfidf_idf or {}).items()} if self._tfidf_idf else None,
             "use_api": self.use_api,
             "backend": self.backend,
+            "embedding_signature": self._embedding_signature,
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
@@ -314,11 +346,14 @@ class VectorStore:
         vs._tfidf_vocab = data.get("vocab")
         vs._tfidf_idf = data.get("idf")
         vs.backend = data.get("backend")
+        vs._embedding_signature = data.get("embedding_signature")
         vs.index_path = path
         return vs
 
     def needs_rebuild(self, current_chunks):
         """判断索引是否需要重建（chunk 数量或内容变化）"""
+        if self._embedding_signature != embedding_signature(self.llm_config):
+            return True
         if len(self.chunks) != len(current_chunks):
             return True
         for a, b in zip(self.chunks, current_chunks):

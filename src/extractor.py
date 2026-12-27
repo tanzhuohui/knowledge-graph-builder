@@ -7,19 +7,40 @@ import time
 import tempfile
 from datetime import datetime
 
+from src.identity import extraction_config_fingerprint, make_triple_id
+from src.schema_paths import resolve_schema_path
+
 
 class CheckpointManager:
-    """抽取过程断点续跑：每完成一个 chunk 立即保存，中断后下次可跳过已完成部分。"""
+    """抽取断点：绑定运行指纹与 chunk 清单，仅在完全一致时复用。"""
+
+    VERSION = 2
 
     def __init__(self, checkpoint_path):
         self.checkpoint_path = checkpoint_path
         self.data = self._load()
 
+    @staticmethod
+    def _empty_data():
+        return {
+            "version": CheckpointManager.VERSION,
+            "created_at": None,
+            "total_chunks": 0,
+            "run_fingerprint": None,
+            "manifest": {},
+            "processed": {},
+        }
+
     def _load(self):
         if os.path.exists(self.checkpoint_path):
-            with open(self.checkpoint_path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        return {"created_at": None, "total_chunks": 0, "processed": {}}
+            try:
+                with open(self.checkpoint_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except (json.JSONDecodeError, OSError):
+                pass
+        return self._empty_data()
 
     def _atomic_save(self):
         dir_name = os.path.dirname(self.checkpoint_path) or "."
@@ -63,13 +84,45 @@ class CheckpointManager:
         print(f"  [WARN] checkpoint 写盘失败（{retries} 次重试后仍被锁），本轮抽取继续但失去磁盘断点续跑能力",
               flush=True)
 
-    def init_run(self, total_chunks):
-        if not self.data.get("created_at"):
+    def _is_compatible(self, run_fingerprint, manifest):
+        if self.data.get("version") != self.VERSION:
+            return False
+        if run_fingerprint is None and manifest is None:
+            return bool(self.data.get("created_at"))
+        return (
+            self.data.get("run_fingerprint") == run_fingerprint
+            and self.data.get("manifest") == manifest
+            and self.data.get("total_chunks") == len(manifest)
+        )
+
+    def init_run(self, total_chunks=None, run_fingerprint=None, manifest=None):
+        """初始化/校验断点。
+
+        调用方传入 run_fingerprint 与 manifest 时，任一内容或配置变化都会
+        丢弃旧进度并从头开始；不传时保留旧式调用行为（仅按总量初始化）。
+        """
+        if manifest is not None:
+            total_chunks = len(manifest)
+        compatible = self._is_compatible(run_fingerprint, manifest)
+        if not compatible:
+            self.data = self._empty_data()
             self.data["created_at"] = datetime.now().isoformat()
-        self.data["total_chunks"] = total_chunks
+        elif not self.data.get("created_at"):
+            self.data["created_at"] = datetime.now().isoformat()
+        if run_fingerprint is not None:
+            self.data["run_fingerprint"] = run_fingerprint
+        if manifest is not None:
+            self.data["manifest"] = manifest
+        self.data["total_chunks"] = int(total_chunks or 0)
         self._atomic_save()
+        return compatible
 
     def is_done(self, chunk_id):
+        if self.data.get("version") != self.VERSION:
+            return False
+        manifest = self.data.get("manifest") or {}
+        if manifest and chunk_id not in manifest:
+            return False
         return chunk_id in self.data.get("processed", {})
 
     def get_triple_count(self):
@@ -79,9 +132,16 @@ class CheckpointManager:
         return total
 
     def get_done_count(self):
-        return len(self.data.get("processed", {}))
+        processed = self.data.get("processed", {})
+        manifest = self.data.get("manifest") or {}
+        if manifest:
+            return sum(1 for chunk_id in processed if chunk_id in manifest)
+        return len(processed)
 
     def add_result(self, chunk_id, triples):
+        manifest = self.data.get("manifest") or {}
+        if manifest and chunk_id not in manifest:
+            raise KeyError(f"chunk 不在当前断点清单中: {chunk_id}")
         self.data.setdefault("processed", {})[chunk_id] = triples
         self._atomic_save()
 
@@ -94,7 +154,7 @@ class CheckpointManager:
     def clear(self):
         if os.path.exists(self.checkpoint_path):
             os.unlink(self.checkpoint_path)
-        self.data = {"created_at": None, "total_chunks": 0, "processed": {}}
+        self.data = self._empty_data()
 
     def exists(self):
         return os.path.exists(self.checkpoint_path) and bool(self.data.get("processed"))
@@ -115,12 +175,7 @@ class EntityExtractor:
             return yaml.safe_load(f)
 
     def _load_schema(self, path):
-        if path is None:
-            path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "config", "schema.json",
-            )
-        with open(path, "r", encoding="utf-8") as f:
+        with open(resolve_schema_path(path), "r", encoding="utf-8") as f:
             return json.load(f)
 
     def _build_prompt(self, text, related_contexts=None):
@@ -570,7 +625,7 @@ class EntityExtractor:
         )[0]
         return by_start[best_start]
 
-    def extract(self, text, chunk_id="unknown", related_contexts=None, image_path=None, low_conf_out=None):
+    def extract(self, text, chunk_id="unknown", related_contexts=None, image_path=None, low_conf_out=None, doc_id=None):
         """抽取三元组。
 
         - 置信度 >= threshold 的三元组进入主结果；
@@ -585,8 +640,11 @@ class EntityExtractor:
             raw = self._call_llm(prompt)
         triples = self._parse_json(raw)
 
-        for t in triples:
+        for ordinal, t in enumerate(triples):
             t["source_chunk"] = chunk_id
+            if doc_id:
+                t["doc_id"] = doc_id
+            t["triple_id"] = make_triple_id(doc_id or chunk_id, chunk_id, t, ordinal)
 
         confidence_threshold = self.llm_config.get("extraction", {}).get(
             "confidence_threshold", 0.7
@@ -601,44 +659,25 @@ class EntityExtractor:
         return filtered
 
     def extract_batch(self, chunks, vector_store=None, rag_k=3, checkpoint_path=None, low_confidence_path=None):
-        checkpoint = CheckpointManager(checkpoint_path) if checkpoint_path else None
-        if checkpoint and checkpoint.exists():
-            done_count = checkpoint.get_done_count()
-            print(f"  Found checkpoint: {done_count}/{len(chunks)} chunks done, resuming...")
-        if checkpoint:
-            checkpoint.init_run(len(chunks))
+        from src.extraction_pipeline import run_extraction_chunks
 
-        all_triples = []
         low_conf = []
-
-        for i, chunk in enumerate(chunks):
-            if checkpoint and checkpoint.is_done(chunk["id"]):
-                print(f"  Skipping chunk {i+1}/{len(chunks)}: {chunk['id']} (already done)")
-                continue
-
-            print(f"  Extracting chunk {i+1}/{len(chunks)}: {chunk['id']}")
-            related_contexts = None
-            if vector_store is not None:
-                related_contexts = vector_store.query(chunk["text"], k=rag_k)
-                related_contexts = [rc for rc in related_contexts if rc["chunk"]["id"] != chunk["id"]]
-                if related_contexts:
-                    print(f"    → RAG context: {len(related_contexts)} similar chunk(s)")
-            try:
-                triples = self.extract(chunk["text"], chunk["id"], related_contexts,
-                                       image_path=chunk.get("image_path"),
-                                       low_conf_out=low_conf)
-                all_triples.extend(triples)
-                if checkpoint:
-                    checkpoint.add_result(chunk["id"], triples)
-            except Exception as e:
-                print(f"  ERROR on chunk {chunk['id']}: {e}")
-
-        if checkpoint:
-            all_triples = checkpoint.get_all_triples()
-            # 仅当所有 chunk 都成功完成才清空断点；
-            # 若有 chunk 报错，保留断点以便下次从中断处续跑。
-            if checkpoint.get_done_count() == len(chunks):
-                checkpoint.clear()
+        config_fp = extraction_config_fingerprint("extract_batch", {}, self.llm_config, self.schema)
+        result = run_extraction_chunks(
+            self,
+            chunks,
+            existing_triples=[],
+            checkpoint_path=checkpoint_path,
+            config_fingerprint=config_fp,
+            vector_store=vector_store,
+            rag_k=rag_k,
+            low_conf=low_conf,
+        )
+        all_triples = result["triples"]
+        checkpoint = result["checkpoint"]
+        if (checkpoint is not None and not result["failed_chunk_ids"]
+                and checkpoint.get_done_count() == len(chunks)):
+            checkpoint.clear()
 
         if low_confidence_path and low_conf:
             os.makedirs(os.path.dirname(low_confidence_path) or ".", exist_ok=True)

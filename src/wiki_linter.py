@@ -5,6 +5,8 @@ import yaml
 import requests
 import time
 
+from src.relation_model import get_edge_evidence, iter_edge_evidence
+
 
 class WikiLinter:
     def __init__(self, graph, wiki_dir, config_path=None):
@@ -59,7 +61,7 @@ class WikiLinter:
     def _check_low_confidence_edges(self):
         low_conf = []
         threshold = 0.5
-        for u, v, attrs in self.graph.edges(data=True):
+        for u, v, attrs in iter_edge_evidence(self.graph):
             conf = attrs.get("confidence", 1.0)
             if conf < threshold:
                 low_conf.append({
@@ -82,12 +84,11 @@ class WikiLinter:
     def _check_contradictory_relations(self):
         contradictions = []
         for u, v, attrs in self.graph.edges(data=True):
-            relations_list = attrs.get("relations", [])
-            if relations_list:
-                unique = {r.get("relation", "") for r in relations_list if r.get("relation")}
-            else:
-                rel = attrs.get("relation", "")
-                unique = {rel} if rel else set()
+            unique = {
+                entry.get("relation", "")
+                for entry in get_edge_evidence(attrs)
+                if entry.get("relation")
+            }
 
             if len(unique) > 1:
                 contradictions.append({

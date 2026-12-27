@@ -11,16 +11,19 @@
 本项目解决的核心问题是：**如何从非结构化文档中提取、组织并持久化知识？**
 
 传统方案有两条路线：
+
 - **RAG (检索增强生成)**：将文档分块 → 向量化 → 存入向量数据库 → 查询时检索相似片段
 - **知识图谱 (KG)**：从文档中抽取实体和关系 → 构建图结构 → 支持图遍历与推理
 
 每条路线都有其局限性：
+
 - RAG 的向量检索基于"语义相似度"，容易遗漏精确的结构化关系，且每次查询都要重新推理
 - 知识图谱是"黑盒"数据格式（JSON/GraphML），人类难以直接阅读和审计
 
 ### 1.2 Karpathy 的启示
 
 2026 年 4 月，Andrej Karpathy 提出了 **"LLM Wiki"** 概念：
+
 - 不用向量数据库，而是让 LLM 将原始文档**编译**为结构化的 Markdown Wiki
 - 知识以人类可读的 `.md` 文件存储，支持 Git 版本控制
 - LLM 定期运行 "Lint" 检查，自动发现矛盾并修复（自愈合）
@@ -56,6 +59,7 @@
 ```
 
 **增量更新机制：**
+
 ```
 首次运行 ──▶ 全量抽取 ──▶ 建立文件快照 (SHA256)
                                    │
@@ -63,13 +67,14 @@
 ```
 
 **为什么两者都要？**
-| 维度 | 知识图谱 | Markdown Wiki |
-|------|---------|--------------|
-| **用途** | 算法分析、图论计算 | 人类阅读、知识管理 |
-| **查询** | Cypher、图遍历 | Obsidian WikiLinks、全文搜索 |
-| **分析** | PageRank、中心度、社区发现 | 不适用 |
-| **可读性** | 低 (JSON/GraphML) | 高 (纯文本 Markdown) |
-| **维护** | 增量更新 (仅处理变更) | 双向同步 (Wiki ↔ Graph) |
+
+| 维度      | 知识图谱              | Markdown Wiki           |
+| ------- | ----------------- | ----------------------- |
+| **用途**  | 算法分析、图论计算         | 人类阅读、知识管理               |
+| **查询**  | Cypher、图遍历        | Obsidian WikiLinks、全文搜索 |
+| **分析**  | PageRank、中心度、社区发现 | 不适用                     |
+| **可读性** | 低 (JSON/GraphML)  | 高 (纯文本 Markdown)        |
+| **维护**  | 增量更新 (仅处理变更)      | 双向同步 (Wiki ↔ Graph)     |
 
 ---
 
@@ -89,6 +94,7 @@ knowledge-graph-builder/
 │   ├── chunker.py               # 文档分块 (fixed / sliding_window / csv)
 │   ├── extractor.py             # LLM 实体关系抽取 (lmstudio / ollama) + 抽取断点续跑 (CheckpointManager)
 │   ├── graph_builder.py         # NetworkX 有向图构建
+│   ├── relation_model.py        # 统一关系/多证据模型
 │   ├── resolver.py              # 实体对齐与消歧 (Levenshtein + LLM)
 │   ├── inferencer.py            # 图推理 (PageRank、社区、传递推理)
 │   ├── querier.py               # 图查询接口 (路径查找、Cypher 导出)
@@ -197,6 +203,7 @@ knowledge-graph-builder/
 #### 2.2.7 自愈合 Linter (`wiki_linter.py`)
 
 检测并修复四类问题：
+
 1. **孤儿实体**：度数为 0 的孤立节点 (warning)
 2. **低置信度边**：confidence < 0.5 的关系 (info)
 3. **矛盾关系**：同一实体对存在多种关系类型 (warning，LLM 自动裁决)
@@ -207,51 +214,57 @@ knowledge-graph-builder/
 基于 SHA256 文件快照的增量处理机制：
 
 **工作原理：**
-1. 首次运行时记录每个文件的哈希、对应 chunk IDs、三元组索引
-2. 后续运行时对比哈希，识别四类状态：新增、修改、删除、未变
-3. 仅对新增/修改文件调用 LLM 抽取，未变文件复用已有数据
-4. 修改文件：先删除旧三元组，再重新抽取
-5. 删除文件：从全量三元组中清除对应记录
-6. 状态保存在 `data/triples/incremental_state.json`
+
+1. 文件身份 `doc_id` 由 `data/raw/` 下规范化相对路径的哈希得到，不依赖 basename 或绝对路径
+2. 每个 chunk 使用 `doc_id__类型_序号`，每条三元组使用稳定的 `triple_id`（文档、chunk、语义内容、重复序号）
+3. 后续运行时对比内容哈希，识别新增、修改、删除、未变；状态仅保存 `doc_id → chunk_ids/triple_ids`
+4. 修改/删除文件按稳定 ID 清理旧数据，不再使用可移位的数组下标
+5. 配置指纹覆盖 prompt、Schema、分块、模型与影响输出的抽取参数；变化时全量重建
+6. 旧版按绝对路径和 `triple_indices` 保存的状态自动迁移并补齐稳定 ID
+7. 状态保存在 `data/triples/incremental_state.json`
 
 #### 2.2.9 双向同步模块 (`wiki_sync.py`) — [NEW]
 
 从 Wiki Markdown 页面的编辑反馈回知识图谱：
 
 **工作原理：**
-1. **解析** — 读取 `data/wiki/entities/*.md` 的 Frontmatter 和关系行（正则匹配 `- **关系** → [[目标]] (置信度: N.NN)`）
-2. **对比** — 与图谱中的出向/入向关系逐条对比，检测：
-   - 新增关系（用户在 Wiki 中添加的关系行）
-   - 删除关系（图谱中有但 Wiki 中不存在的关系）
-   - 置信度变更（用户手动修改的置信度值）
-   - 实体类型变更
-3. **应用** — 将变更写回 NetworkX 图，标记 `wiki_updated=True`，保存为 GraphML/GEXF/JSON
+
+1. **关系/证据模型** — `relation_model.py` 定义边上的完整证据列表；`relation/confidence/source_text/source_chunk` 只是最高置信度证据的派生主字段
+2. **解析** — 读取页面 Frontmatter、类型和关系/证据行（含稳定 `<!-- eid:... -->` 标记和来源 chunk）
+3. **对比** — 图是唯一真相源：带 eid 的页面按证据逐条对比；旧版无 eid 行按关系组粗粒度对比，保留图中未展示的额外证据
+4. **应用** — 只增删改对应证据；证据全部删除才删边，主字段由模型统一重算
+5. **收敛** — 应用后按最终图重写受影响实体和所有关系对端页面，并刷新索引；下一轮同步应无差异
+6. **页面断点** — `.wiki_checkpoint.json` 保存实体投影指纹，未变化页面不再调用 LLM，图谱变化时只重建受影响页面
 
 **支持的编辑操作：**
-| Wiki 编辑行为 | 图谱变更 |
-|-------------|---------|
-| 添加 `- **REL** → [[目标]] (置信度: 0.9)` | 新增出向边 |
-| 添加 `- **REL** ← [[来源]] (置信度: 0.8)` | 新增入向边 |
-| 删除关系行 | 删除对应边 |
-| 修改置信度值 | 更新边置信度 |
-| 修改 `**类型**` 字段 | 更新节点类型 |
+
+| Wiki 编辑行为                          | 图谱变更   |
+| ---------------------------------- | ------ |
+| 添加 `- **REL** → [[目标]] (置信度: 0.9)` | 新增出向证据，双端页面刷新 |
+| 添加 `- **REL** ← [[来源]] (置信度: 0.8)` | 新增入向证据，双端页面刷新 |
+| 删除带 eid 的证据行 | 只删除该证据；最后一条证据删除后才移除边 |
+| 修改带 eid 行的置信度 | 只更新对应证据 |
+| 修改 `**类型**` 字段 | 更新节点类型并重写页面 |
 
 #### 2.2.11 飞书同步插件 (`sync_feishu.py`)
 
 针对企业知识库的自动化同步插件，支持将飞书 (Feishu/Lark) 知识库无缝转为本地 Markdown。
 
 **设计思路：**
+
 1. **API 优先**：通过飞书开放平台 API (`open.feishu.cn`) 获取结构化数据，而非网页抓取，保证稳定性。
 2. **递归遍历**：自动从 `root_node` 开始，深度优先遍历知识库节点树。
 3. **Markdown 转换**：将飞书的 Block 结构（标题、正文、列表、图片）转换为本项目可识别的 Markdown 格式。
 4. **图片处理**：自动调用媒体下载 API 将图片保存至 `data/raw/feishu_images/`，并修正 Markdown 引用路径。
 
 **支持元素：**
+
 - **文本/公式**：完美支持文本和 LaTeX 格式公式。
 - **图片**：自动下载并建立本地引用。
 - **链接**：提取并保留文档内外部链接。
 
 **注意事项：**
+
 - 当前使用的 `gemma-4-e4b-it` 为纯文本模型，无法解析图片中的视觉信息。
 - 如需完全解析图片内容，建议后续升级为多模态模型（如 Qwen-VL）。
 
@@ -260,24 +273,28 @@ knowledge-graph-builder/
 抽取过程每完成一个 chunk 立即保存中间结果，中断后下次运行自动跳过已完成部分。
 
 **工作原理：**
+
 1. 启动抽取时创建 `CheckpointManager`，初始化 `data/triples/extraction_checkpoint.json`
 2. 每完成一个 chunk 的 LLM 抽取，立即原子写入 checkpoint（`tempfile + os.replace`，防崩溃损坏）
-3. 下次运行时检测到 checkpoint 文件，打印 `Found checkpoint: X/Y chunks done, resuming...`，跳过已完成 chunk
-4. 全部 chunk 完成后自动删除 checkpoint 文件
+3. checkpoint 绑定运行指纹与 chunk 清单（doc_id、内容哈希）；只有完全一致才复用已完成 chunk
+4. 内容或配置变化会作废旧断点；部分 chunk 失败时保留断点且不注册该文档，重跑按稳定身份去重
+5. 整条管线成功且没有失败 chunk 后才删除 checkpoint
 
 **Checkpoint 文件格式：**
+
 ```json
 {
-  "created_at": "2026-07-10T14:30:00",
+  "version": 2,
+  "created_at": "2026-12-27T18:00:00",
   "total_chunks": 500,
-  "processed": {
-    "chunk_abc123": [{"subject": "...", "relation": "...", ...}],
-    "chunk_def456": [...]
-  }
+  "run_fingerprint": "sha256(config_fingerprint + manifest)",
+  "manifest": {"doc_x__chunk_0": {"doc_id": "doc_x", "content_hash": "..."}},
+  "processed": {"doc_x__chunk_0": [{"triple_id": "trp_...", "doc_id": "doc_x", "...": "..."}]}
 }
 ```
 
 **适用场景：**
+
 - 大规模文档抽取（数百个 chunk），单次运行耗时数小时
 - 网络不稳定或 LLM 服务偶发中断
 - 增量模式下新增/修改文件较多时
@@ -302,17 +319,20 @@ knowledge-graph-builder/
 对超出 LLM context window 的文档引入向量检索作为补充。
 
 **架构：**
+
 1. **向量索引构建**：抽取阶段将文档分块构建 TF-IDF 向量（零外部依赖），或通过 LLM Provider 的 embedding API
 2. **RAG 上下文增强**：抽取每个 chunk 时，查询 top-3 语义相似 chunk 加入 LLM prompt，帮助跨文档关联
 3. **混合搜索**：`scripts/run_rag_search.py` 支持向量搜索 + 图谱遍历 + 路径发现，可交互式查询
 
 **后端方案：**
-| 方案 | 依赖 | 精度 |
-|------|------|------|
-| TF-IDF (默认 / 降级) | numpy | 中等 |
-| API Embedding | DashScope `text-embedding-v3` / OpenAI 兼容 `/embeddings` | 高（1024 维语义向量） |
+
+| 方案               | 依赖                                                      | 精度            |
+| ---------------- | ------------------------------------------------------- | ------------- |
+| TF-IDF (默认 / 降级) | numpy                                                   | 中等            |
+| API Embedding    | DashScope `text-embedding-v3` / OpenAI 兼容 `/embeddings` | 高（1024 维语义向量） |
 
 **使用方式：**
+
 ```bash
 # 抽取时启用 RAG 增强
 python scripts/run_extraction.py --rag
@@ -328,6 +348,7 @@ python scripts/run_rag_search.py --rebuild
 ```
 
 **当前限制：**
+
 - 向量索引首次需运行 `run_rag_search.py --rebuild`（或带 `--rag` 的抽取）生成 `data/chunks/vector_index.json`。
 - API Embedding 在 `provider ∈ {lmstudio, openai, deepseek}` 或 `base_url` 含 `openai` / `dashscope` / `deepseek` 时启用。注意 **DeepSeek 账户无 `/embeddings` 端点**（chat 正常、embedding 路由 404），故 embedding 实际由 DashScope `text-embedding-v3`（复用 vision 凭证，1024 维）承载；未配置 `embedding` 段时降级为 TF-IDF。`build_index()` 已加批次/整体重试（2s→4s 指数退避，最多 3 次）与失败醒目告警，索引文件持久化 `backend` 字段（见 STATUS §1.15）。
 - Web UI 「🔎 混合搜索」标签页与 `run_rag_search.py` 共用同一向量索引。
@@ -337,26 +358,29 @@ python scripts/run_rag_search.py --rebuild
 根据文档内容利用 LLM 分析并自动优化 `config/schema.json`：
 
 **工作流程：**
+
 1. 读取 `data/raw/` 中**全部**文档，每种格式自动提取文本（`.md`/`.txt`/`.csv`/`.docx`/`.xlsx`/`.pptx`/`.pdf`/图片）
 2. 按 `batch_max_chars=20000` 自动分批，每批内的文档样本结合当前 schema 构建 prompt
 3. 逐批调用 LLM 分析是否需要新增/修改实体类型或关系类型，跨批次**去重合并**建议
 4. 展示汇总 diff 给用户确认后写回 `config/schema.json`
 
 **触发方式：**
+
 - **自动提示**：检测到新增文件或 `--full` 全量重建时，交互式询问是否运行
 - **手动运行**：`python scripts/run_extraction.py --schema-update`
 - **非交互模式**：`python scripts/run_extraction.py --schema-update --yes`
 
 ### 2.12 技术栈更新
 
-| 组件 | 选型 | 说明 |
-|------|------|------|
-| **LLM** | gemma-4-e4b-it (via LMStudio) | 本地部署，OpenAI 兼容 API |
-| **图处理** | NetworkX 3.0+ | 轻量级 Python 图库 |
-| **文本处理** | PyYAML, python-Levenshtein | 配置解析与字符串相似度 |
-| **可视化** | Gephi, yEd, Obsidian；Web UI (D3.js 抽样视图 + sigma.js v2/WebGL 全量视图 + Canvas 2D 降级) | 图谱与知识库浏览 |
-| **增量追踪** | SHA256 快照 | 文件级变更检测 |
-| **双向同步** | Markdown 解析 + 图变更应用 | Wiki ↔ Graph 双向更新 |
+| 组件       | 选型                                                                               | 说明                 |
+| -------- | -------------------------------------------------------------------------------- | ------------------ |
+| **LLM**  | gemma-4-e4b-it (via LMStudio)                                                    | 本地部署，OpenAI 兼容 API |
+| **图处理**  | NetworkX 3.0+                                                                    | 轻量级 Python 图库      |
+| **文本处理** | PyYAML, python-Levenshtein                                                       | 配置解析与字符串相似度        |
+| **可视化**  | Gephi, yEd, Obsidian；Web UI (D3.js 抽样视图 + sigma.js v2/WebGL 全量视图 + Canvas 2D 降级) | 图谱与知识库浏览           |
+| **增量追踪** | SHA256 快照                                                                        | 文件级变更检测            |
+| **双向同步** | Markdown 解析 + 图变更应用                                                              | Wiki ↔ Graph 双向更新  |
+
 
 ### 2.13 Web UI 可视化架构 (v1.13.0)
 
@@ -644,6 +668,7 @@ python -m pytest tests/ -v
 | **Denser.ai** | 2026-04-16 | "Compile once, query many"；hybrid retrieval 企业落地方案 |
 | **Decode The Future** | 2026-04-13 | 3-layer pattern；L1 cache 隐喻；scale ceiling 分析 |
 | **NewClawTimes** | 2026-04-05 | Agent memory design；context-limit reset 问题 |
+
 
 ### 4.3 核心观点摘录
 

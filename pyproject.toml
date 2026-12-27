@@ -29,3 +29,4 @@ dependencies = [
 [project.optional-dependencies]
 # 评估基线若未来需要额外度量可装此组
 eval = ["scikit-learn>=1.0"]
+dev = ["pytest>=8.0,<10.0"]
