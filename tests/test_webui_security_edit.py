@@ -173,6 +173,20 @@ class TestWebUIEditAndAuth(unittest.TestCase):
         self.assertIn("escapeHtml(r)", script)
         self.assertIn('/static/app.js', html)
 
+    def test_static_assets_and_vendor_are_served(self):
+        app = webui.create_app()
+        client = app.test_client()
+        for path in ("/static/app.js", "/static/app.css", "/static/login.js",
+                     "/static/login.css", "/vendor/sigma.min.js"):
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200, path)
+            self.assertGreater(len(response.data), 0)
+            response.close()
+        index = client.get("/")
+        self.assertEqual(index.status_code, 200)
+        self.assertIn(b'/static/app.js', index.data)
+        index.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,7 +65,9 @@ def create_app(write_token=None, auto_login=None):
     ws = WikiSync(G, WIKI_DIR)
     graph_lock = threading.RLock()
 
-    app = Flask(__name__)
+    # Flask 内置 static 路由必须指向拆分后的 scripts/static，否则会以默认的
+    # src/webui/static（不存在）抢先匹配 /static/* 并返回 404。
+    app = Flask(__name__, static_folder=STATIC_DIR, static_url_path="/static")
     app.config["WRITE_TOKEN"] = write_token
     app.config["AUTO_LOGIN"] = bool(auto_login)
     session_cookie = "kgb_write_session"
@@ -315,10 +317,6 @@ def create_app(write_token=None, auto_login=None):
     def serve_vendor(name):
         vend = os.path.join(STATIC_DIR, "vendor")
         return send_from_directory(vend, name)
-
-    @app.route("/static/<path:name>")
-    def serve_static(name):
-        return send_from_directory(STATIC_DIR, name)
 
     @app.route("/api/stats")
     def api_stats():
